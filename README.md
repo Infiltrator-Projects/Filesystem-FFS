@@ -1,8 +1,10 @@
 # Filesystem-FFS
 
+> **Provider format boundary.** FFS owns DOS1 (standard), DOS3 (international), DOS5 (directory cache) and DOS7 (long names) as native format modes of one provider, not four independent providers. Current probe accepts DOS1/3/5; the current formatter is DOS1-only, and write support remains profile-dependent. DOS7 recognition, formatting and native operations are outstanding.
+
 ## 1. Purpose and format scope
 
-Amiga Fast File System (DOS1/DOS3/DOS5 mutation subset), distinct from OFS. This repository owns the format-specific implementation of `FFS.so` for InfiltratorOS.
+Amiga Fast File System (DOS1, DOS3, DOS5 and DOS7), distinct from OFS. Current support is restricted as described below. This repository owns the format-specific implementation of `FFS.so` for InfiltratorOS.
 
 ## 2. On-disk architecture and invariants
 
