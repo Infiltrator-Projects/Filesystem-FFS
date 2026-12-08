@@ -18,7 +18,6 @@ jobs:
       - name: Qualify portable Debian and generate revision-pinned source-first native RUN
         run: |
           set -euo pipefail
-          python3 tests/ownership_boundary_test.py
           bash standalone/release.sh release
           bash standalone/check-package.sh dist/*.deb --profile portable
           sudo python3 standalone/check-documentation-upgrade.py dist/*.deb

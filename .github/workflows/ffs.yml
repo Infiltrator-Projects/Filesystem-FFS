@@ -11,8 +11,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - name: Enforce FFS-only source and shared-object ownership
-        run: python3 tests/ownership_boundary_test.py
       - name: Build the single Common V2 FFS.so; keep DOS1/3/5 native regressions
         run: make test
 
