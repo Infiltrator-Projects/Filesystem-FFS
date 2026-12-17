@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   native-ffs:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Verify preinstalled build prerequisites

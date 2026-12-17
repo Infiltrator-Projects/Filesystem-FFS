@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   ffs:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, linux-native]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Build the single Common V2 FFS.so; keep DOS1/3/5 native regressions
@@ -25,3 +25,4 @@ jobs:
           test -f "$stage/System/Filesystems/FFS.so"
           test -f "$stage/System/Resources/Documentation/Filesystem-FFS.pdf"
           test "$(head -c 5 "$stage/System/Resources/Documentation/Filesystem-FFS.pdf")" = '%PDF-'
+    if: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) }}
