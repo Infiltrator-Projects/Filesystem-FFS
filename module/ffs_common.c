@@ -2138,7 +2138,7 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t id,
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
     return NULL;
 }
-__attribute__((used,section(".ifsmeta")))
+__attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:ffs:common2";
 static const IfsFsModuleApiV2 api={
     IFS_FS_COMMON_ABI_V2,sizeof(IfsFsModuleApiV2),"ffs",
