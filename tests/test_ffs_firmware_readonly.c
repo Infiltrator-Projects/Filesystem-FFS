@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Exercise the actual firmware descriptor and native FFS engine. A valid
- * writable host must be denied before the first read or write callback.
+ * The production driver must accept a read-only host with no write callbacks.
  */
 #include <infiltratr/filesystem_module_v2.h>
 #include <stdint.h>
@@ -21,14 +20,14 @@ int main(void)
     const IfsFsModuleApiV2 *api=infiltrator_filesystem_api_v2();
     CHECK(ifs_fs_api_v2_valid(api,"ffs"));
     CHECK(api->runtime_profiles ==
-          (IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE));
+          (IFS_FS_PROFILE_HOSTED | IFS_FS_PROFILE_FREESTANDING | IFS_FS_PROFILE_FIRMWARE));
     const IfsFsCoreOpsV2 *core=(const void *)
         ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     CHECK(core && core->mount && core->probe &&
           core->read && core->stat && core->directory_entry &&
-          !core->write && !core->create && !core->remove);
+          core->write && core->create && !core->remove);
     const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
-    CHECK(vol && !vol->format);
+    CHECK(vol && vol->format);
     Media media={0};
     IfsFsHostRuntimeV2 host={0};
     host.abi_version=IFS_FS_HOST_ABI_V2;
@@ -44,10 +43,6 @@ int main(void)
     host.allocate=allocate;
     host.release=release;
     CHECK(ifs_fs_host_v2_valid(&host));
-    IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
-    void *volume=(void *)(uintptr_t)1u;
-    CHECK(core->mount(&host,&volume,&info)==IFS_FS_ACCESS &&
-          !volume && !media.reads && !media.writes);
     host.capabilities=IFS_FS_HOST_READ_ONLY;
     host.write_at=NULL;host.flush=NULL;
     CHECK(ifs_fs_host_v2_valid(&host));

@@ -8,4 +8,4 @@ if nm -D --defined-only "$binary" | grep -E 'infiltrator_filesystem_module_v[12]
  echo 'Historical filesystem ABI leaked into production FFS.so' >&2
  exit 1
 fi
-readelf -SW "$binary" | grep -F '.infiltrator_boot'
+bash "$(dirname "$0")"/check-single-driver.sh "$binary"

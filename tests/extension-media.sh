@@ -11,7 +11,7 @@ cd "$work"
 # Native 512-byte FFS has 72 pointers per file header or list block.
 PYTHONPATH="$oracle" python3 "$oracle/bin/xdftool" clean.hdf create size=64Mi + format Test ffs \
     + makedir boot + write "$files/vmlinuz" boot/vmlinuz + write "$files/initramfs" boot/initramfs
-objcopy --dump-section .infiltrator_boot=profile.elf "$module" copy.so
+cp -- "$module" "profile.elf"
 test -s profile.elf
 python3 - <<'MEDIA'
 import mmap,struct,subprocess

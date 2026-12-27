@@ -16,24 +16,6 @@ FetchContent_MakeAvailable(infiltratr_common)
 # Common is a link-time dependency; its development files must not be installed
 # by this standalone filesystem package.
 set_property(DIRECTORY "${infiltratr_common_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
-# Hosted and firmware profiles reuse the same native FFS block parser.
-# The embedded ELF imports no libc, Linux VFS, FUSE or special EFI driver.
-set(FFS_FIRMWARE_DIR "${CMAKE_CURRENT_BINARY_DIR}/firmware")
-set(FFS_FIRMWARE_ELF "${FFS_FIRMWARE_DIR}/FFS.so")
-add_custom_command(OUTPUT "${FFS_FIRMWARE_ELF}"
- COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/module/firmware"
-  -B "${FFS_FIRMWARE_DIR}" -DCMAKE_BUILD_TYPE=Release
-  "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-  "-DCOMMON_INCLUDE_DIR=${infiltratr_common_SOURCE_DIR}/include"
- COMMAND "${CMAKE_COMMAND}" --build "${FFS_FIRMWARE_DIR}" --parallel 2
- DEPENDS module/firmware/CMakeLists.txt module/firmware/runtime.c
-  module/ffs_common.c
-  native/filesystems/ffs/module/ffs_module.c
-  native/filesystems/ffs/core/ffs_core.c
-  native/filesystems/ffs/core/ffs_primitives.c
-  "${infiltratr_common_SOURCE_DIR}/include/infiltratr/filesystem_module_v2.h"
- VERBATIM)
-add_custom_target(ffs-firmware-elf DEPENDS "${FFS_FIRMWARE_ELF}")
 
 set(FFS "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/ffs")
 set(DEF "${CMAKE_CURRENT_SOURCE_DIR}/native/defrag")
@@ -49,31 +31,28 @@ target_compile_options(ffs-unified PRIVATE
     -Wall -Wextra -Wpedantic -Werror -fvisibility=hidden)
 target_link_options(ffs-unified PRIVATE
     -Wl,-z,defs -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/module/v2-only.map)
-target_link_libraries(ffs-unified PRIVATE InfiltratrCommon::Common OpenSSL::Crypto)
-set_target_properties(ffs-unified PROPERTIES PREFIX "" OUTPUT_NAME "FFS" SUFFIX ".so")
-add_dependencies(ffs-unified ffs-firmware-elf)
-set_property(TARGET ffs-unified APPEND PROPERTY LINK_DEPENDS "${FFS_FIRMWARE_ELF}")
+# One standalone Common V2 ELF. Boot supplies a read-only host at run time.
+target_sources(ffs-unified PRIVATE module/standalone.c)
+set_source_files_properties(module/standalone.c PROPERTIES COMPILE_OPTIONS "-fno-lto")
+set_target_properties(ffs-unified PROPERTIES NO_SONAME TRUE)
+target_include_directories(ffs-unified PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
+target_compile_options(ffs-unified PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+target_link_options(ffs-unified PRIVATE
+  -ffreestanding -fno-builtin -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-red-zone -mgeneral-regs-only -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+  -nostdlib -Wl,-Bsymbolic,-z,defs,-z,noexecstack,-z,relro,-z,now,-z,nopack-relative-relocs,-z,max-page-size=4096 -Wl,--gc-sections)
 add_custom_command(TARGET ffs-unified POST_BUILD
- COMMAND "${CMAKE_OBJCOPY}" --add-section
-   ".infiltrator_boot=${FFS_FIRMWARE_ELF}"
-   --set-section-flags .infiltrator_boot=readonly
-   "$<TARGET_FILE:ffs-unified>"
- VERBATIM)
+  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/check-single-driver.sh" "$<TARGET_FILE:ffs-unified>"
+  VERBATIM)
+set_target_properties(ffs-unified PROPERTIES PREFIX "" OUTPUT_NAME "FFS" SUFFIX ".so")
 if(BUILD_TESTING)
   add_executable(ffs-extension-media tests/ffs_extension_media.c)
   target_include_directories(ffs-extension-media PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
   target_compile_options(ffs-extension-media PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(ffs-extension-media PRIVATE ${CMAKE_DL_LIBS})
-    add_executable(ffs-firmware-readonly-test
-    tests/test_ffs_firmware_readonly.c
-    module/ffs_common.c
-    "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/ffs/module/ffs_module.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/ffs/core/ffs_core.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/ffs/core/ffs_primitives.c")
-  target_include_directories(ffs-firmware-readonly-test PRIVATE
-    "${infiltratr_common_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/native/filesystems/ffs/module")
-  target_compile_definitions(ffs-firmware-readonly-test PRIVATE IFS_FFS_FIRMWARE_BUILD=1)
+  add_executable(ffs-firmware-readonly-test tests/test_ffs_firmware_readonly.c)
+  target_include_directories(ffs-firmware-readonly-test PRIVATE "${infiltratr_common_SOURCE_DIR}/include")
+  target_link_libraries(ffs-firmware-readonly-test PRIVATE ffs-unified)
   target_compile_options(ffs-firmware-readonly-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME ffs-firmware-readonly-lease COMMAND ffs-firmware-readonly-test)
   add_executable(ffs-common-abi-test tests/test_ffs_common.c)
