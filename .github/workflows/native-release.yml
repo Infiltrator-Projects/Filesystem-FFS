@@ -18,14 +18,14 @@ jobs:
           set -euo pipefail
           sudo install -d -m 1777 /Temporary
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils cmake git jq pkg-config libssl-dev libsqlite3-dev dpkg-dev busybox-static cpio
+          sudo apt-get install -y --no-install-recommends build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev busybox-static cpio
       - name: Verify native temporary directory
         shell: bash
         run: test -d /Temporary && test ! -L /Temporary && test -w /Temporary
       - uses: actions/checkout@v4
       - name: Build tools and pinned Common dependencies
         run: |
-          for p in build-essential binutils cmake git jq pkg-config libssl-dev libsqlite3-dev dpkg-dev; do
+          for p in build-essential binutils cmake git pkg-config libssl-dev libsqlite3-dev dpkg-dev; do
             status=$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)
             [[ "$status" == 'install ok installed' ]] || { echo "::error::Missing native prerequisite $p"; exit 1; }
           done
@@ -40,10 +40,11 @@ jobs:
       - name: Prove source-first RUN creates CPU-native Debian with one SO and PDF
         run: |
           set -euo pipefail
-          FS_SO="$(jq -er '.module' standalone/config.json)"
-          FS_REPO="$(jq -er '.repository' standalone/config.json)"
-          FS_ABI="$(jq -er '.abi' standalone/config.json)"
-          FS_PDF="$(jq -er '.pdf' standalone/config.json)"
+          . standalone/identity.sh
+          FS_SO=$module
+          FS_REPO=$repository
+          FS_ABI=$abi
+          FS_PDF=$pdf
           run_file="$(find dist -maxdepth 1 -type f -name '*.run' -print -quit)"
           test "$(wc -c < "$run_file")" -lt 8192
           ! grep -aF '__IFS_SOURCE_PAYLOAD_BELOW__' "$run_file"
@@ -140,10 +141,10 @@ jobs:
           # Never replace a release tag or publish for a different commit.
           test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
           if gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
-            tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type')"
+            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --template '{{.object.sha}}')"
+            tag_type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --template '{{.object.type}}')"
             if [[ "$tag_type" == tag ]]; then
-              tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.object.sha')"
+              tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --template '{{.object.sha}}')"
             fi
             if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
               echo "Immutable $tag belongs to $tag_sha; no new release without VERSION bump"
