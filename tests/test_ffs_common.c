@@ -6,17 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 extern const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void);
-typedef struct {uint8_t *bytes,*durable;uint64_t size;unsigned writes,flushes,fail_flush;} Media;
+typedef struct {uint8_t *bytes,*durable;uint64_t size;unsigned writes,flushes,fail_flush,sector;} Media;
 static int rd(void *ctx,uint64_t at,void *out,uint32_t n)
 {
     Media *m=ctx;
-    if(at%512u || n%512u || n>4096u || at>m->size || n>m->size-at)return -1;
+    const uint32_t sector=m->sector?m->sector:512u;
+    if(at%sector || n%sector || n>4096u || at>m->size || n>m->size-at)return -1;
     memcpy(out,m->bytes+at,n);return 0;
 }
 static int wr(void *ctx,uint64_t at,const void *in,uint32_t n)
 {
     Media *m=ctx;
-    if(at%512u || n%512u || n>4096u || at>m->size || n>m->size-at)return -1;
+    const uint32_t sector=m->sector?m->sector:512u;
+    if(at%sector || n%sector || n>4096u || at>m->size || n>m->size-at)return -1;
     memcpy(m->bytes+at,in,n);++m->writes;return 0;
 }
 static int cancelled(void *ctx){(void)ctx;return 1;}
@@ -64,17 +66,17 @@ static int allocation_test(void *session,uint64_t size,uint64_t free_expected)
         free_bytes!=free_expected || free_bytes+reserved+allocated!=size;
 }
 static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
-                       uint32_t blocks)
+                       uint32_t blocks,uint32_t sector)
 {
-    Media media={.size=(uint64_t)blocks*512u};
+    Media media={.size=(uint64_t)blocks*512u,.sector=sector};
     media.bytes=calloc(1,(size_t)media.size);
     if(!media.bytes)return 1;
     int result=1;
     IfsFsHostRuntimeV2 h={
         .abi_version=IFS_FS_HOST_ABI_V2,.structure_bytes=sizeof(h),
         .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,
-        .volume_bytes=media.size,.logical_sector_bytes=512u,
-        .physical_sector_bytes=512u,.maximum_transfer_bytes=4096u,
+        .volume_bytes=media.size,.logical_sector_bytes=sector,
+        .physical_sector_bytes=sector,.maximum_transfer_bytes=4096u,
         .context=&media,.read_at=rd,.write_at=wr,.flush=flush,
         .allocate=alloc,.release=rel
     },ro=h;
@@ -371,9 +373,9 @@ done:
  * policies. The earlier test separately covers writes surviving a failed flush.
  */
 static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
-                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary)
+                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary,unsigned sector)
 {
-    Media media={.size=8192u*512u};
+    Media media={.size=8192u*512u,.sector=sector};
     media.bytes=calloc(1,(size_t)media.size);
     media.durable=calloc(1,(size_t)media.size);
     int result=1;
@@ -382,8 +384,8 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     IfsFsHostRuntimeV2 h={
         .abi_version=IFS_FS_HOST_ABI_V2,.structure_bytes=sizeof(h),
         .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,
-        .volume_bytes=media.size,.logical_sector_bytes=512u,
-        .physical_sector_bytes=512u,.maximum_transfer_bytes=4096u,
+        .volume_bytes=media.size,.logical_sector_bytes=sector,
+        .physical_sector_bytes=sector,.maximum_transfer_bytes=4096u,
         .context=&media,.read_at=rd,.write_at=wr,.flush=flush,
         .allocate=alloc,.release=rel
     },ro=h;
@@ -463,16 +465,26 @@ int main(void)
        !defrag->recover || !defrag->release_plan ||
        (api->runtime_profiles & IFS_FS_PROFILE_KERNEL) ||
        api->group_mask!=(IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
+                        IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)|
                         IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
                         IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
                         IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION))) {
         fputs("FFS Common V2 capability contract invalid\n",stderr);
         return 1;
     }
-    if(format_test(core,volume,8192u) || format_test(core,volume,131072u))return 1;
+    const IfsFsFormatProfileOpsV2 *format=(const void *)ifs_fs_group_v2(
+        api,IFS_FS_GROUP_FORMAT_PROFILE);
+    IfsFsFormatProfileV2 p={.structure_bytes=sizeof p};
+    if(!format || !format->get_default || format->get_default(&p) ||
+       !ifs_fs_format_profile_v2_valid(&p) || p.format_variant!=1u ||
+       p.probe_variant!=1u || p.exact_block_bytes!=512u)return 1;
+    if(format_test(core,volume,8192u,512u) || format_test(core,volume,131072u,512u) ||
+       format_test(core,volume,131072u,4096u))return 1;
     for(unsigned policy=0u;policy<=10u;policy+=10u)
         for(unsigned boundary=1u;boundary<=5u;++boundary)
-            if(power_loss_test(core,volume,defrag,policy,boundary))return 1;
+            if(power_loss_test(core,volume,defrag,policy,boundary,512u) ||
+               power_loss_test(core,volume,defrag,policy,boundary,4096u))return 1;
+    puts("FFS-4096-HOST-REPLAY-AND-FRAGMENTED-FILES-PASS");
     puts("FFS-POWER-LOSS-ALL-FIVE-BARRIERS-BOTH-POLICIES-PASS");
     puts("FFS-DOS1-FORMAT-BOOT-CHECKSUM-BITMAP-EXTENSION-AND-MOUNT-PASS");
     puts("FFS-STRICT-COMMON-V2-CONTRACT-PASS");

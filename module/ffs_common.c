@@ -35,7 +35,7 @@ static struct {
     uint32_t variant;
     int mounted,recovery_pending;
     int growth_ready,write_fault;
-    uint32_t growth_first,growth_hint;
+    uint32_t growth_first,growth_hint,floppy_map;
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
     FfsRelocationPlan *plan;
 #endif
@@ -395,6 +395,14 @@ static uint32_t relocation_crc(uint32_t crc,const uint8_t *p,size_t n)
     }
     return crc;
 }
+/* No implicit 512e guarantees. Locator publication and recovery use a
+ * whole native host sector, including the neighbouring bitmap bytes. */
+static int relocation_geometry(const IfsFsHostRuntimeV2 *h)
+{
+    const uint32_t n=h->logical_sector_bytes;
+    return (n==512u || n==4096u) && h->physical_sector_bytes==n &&
+           h->maximum_transfer_bytes>=n && !(h->volume_bytes%n);
+}
 static int relocation_marker(uint8_t marker[512],int *pending)
 {
     *pending=0;
@@ -410,7 +418,12 @@ static int relocation_marker(uint8_t marker[512],int *pending)
         uint32_t next=sum+bitmap_word(boot,i);
         sum=next+(next<sum?1u:0u);
     }
-    if(sum!=UINT32_MAX)return IFS_FS_UNSUPPORTED;
+    /* An unbootable DOS1 double-density ADF may have an unset boot
+     * checksum. Accept that convention only on the verified 880/881
+     * layout, with an entirely empty code area. Sector 1 must still be
+     * zero or a validated pending locator. */
+    if(sum!=UINT32_MAX && !(s.floppy_map && !bitmap_word(boot,1u)))
+        return IFS_FS_UNSUPPORTED;
     for(unsigned i=12u;i<512u;++i)if(boot[i])return IFS_FS_UNSUPPORTED;
     rc=ifs_fs_host_read_bytes_v2(&s.io,512u,marker,512u);
     if(rc!=IFS_FS_OK)return rc;
@@ -452,6 +465,15 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
     s.v.io.context=&s.io;
     s.variant=variant;s.mounted=1;
     s.growth_ready=0;s.write_fault=0;s.recovery_pending=0;s.growth_first=0;s.growth_hint=0;
+    s.floppy_map=0u;
+    if(variant==1u && s.v.blocks==1760u && s.v.root_block==880u &&
+       s.v.io.block_bytes==512u && s.v.hash_size==72u) {
+        uint8_t root[512];
+        if(bitmap_read(880u,root)==IFS_FS_OK && bitmap_checksum(root,128u) &&
+           bitmap_word(root,0u)==2u && bitmap_word(root,127u)==1u &&
+           bitmap_word(root,78u)==UINT32_MAX && bitmap_word(root,79u)==881u &&
+           !bitmap_word(root,104u))s.floppy_map=881u;
+    }
     s.handle=++s.generation;
     info->variant=variant;info->max_name_bytes=60u;
     info->block_bytes=s.v.io.block_bytes;
@@ -466,7 +488,7 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
     }
     if(pending) {
         if((h->capabilities&IFS_FS_HOST_READ_ONLY) ||
-           h->logical_sector_bytes!=512u || h->physical_sector_bytes!=512u) {
+           !relocation_geometry(h)) {
             s.v.mounted=0u;s.mounted=0;s.handle=0;return IFS_FS_BUSY;
         }
         s.recovery_pending=1;info->free_bytes=0u;
@@ -671,10 +693,11 @@ static void grow_checksum(uint8_t *p,uint32_t i)
 }
 static uint32_t grow_metadata(uint32_t ordinal)
 {
+    if(s.floppy_map && !ordinal)return s.floppy_map;
     uint32_t b=ordinal+2u;
     return b>=s.v.root_block?b+1u:b;
 }
-/* Verify the exact formatter-owned allocation geometry once per mount.
+/* Verify the exact formatter or single-bitmap ADF geometry once per mount.
  * A foreign bitmap placement remains readable, but cannot use this
  * bounded writer. Never allocate a root, bitmap or bitmap-extension
  * block even if malformed media advertises it as free. */
@@ -686,7 +709,8 @@ static int grow_profile(void *volume)
        !(s.io.capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.write_fault)return IFS_FS_IO_ERROR;
     if(s.variant!=1u || s.v.io.block_bytes!=GROW_BS ||
-       s.io.logical_sector_bytes!=GROW_BS || s.v.blocks>4194304u ||
+       (s.io.logical_sector_bytes!=GROW_BS && s.io.logical_sector_bytes!=4096u) ||
+       s.v.blocks>4194304u ||
        s.v.hash_size!=72u)return IFS_FS_UNSUPPORTED;
     if(s.growth_ready)return IFS_FS_OK;
     uint8_t root[512],ext[512],map[512];uint64_t free_bytes=0;
@@ -694,7 +718,7 @@ static int grow_profile(void *volume)
     rc=bitmap_read(s.v.root_block,root);if(rc!=IFS_FS_OK)return rc;
     const uint32_t maps=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS;
     const uint32_t exts=maps>25u?(maps-25u+126u)/127u:0u;
-    const uint32_t last=grow_metadata(maps+exts-1u);
+    const uint32_t last=s.floppy_map?1u:grow_metadata(maps+exts-1u);
     for(uint32_t i=0;i<maps;++i) {
         uint32_t ptr;
         if(i<25u)ptr=bitmap_word(root,79u+i);
@@ -711,7 +735,8 @@ static int grow_profile(void *volume)
         rc=bitmap_read(ptr,map);if(rc!=IFS_FS_OK)return rc;
         for(uint32_t k=0;k<GROW_BITS;++k) {
             uint32_t disk=2u+i*GROW_BITS+k;
-            if((disk<=last || disk==s.v.root_block || disk>=s.v.blocks) &&
+            if((disk<=last || disk==s.v.root_block || disk==s.floppy_map ||
+                (disk>=s.v.blocks && !s.floppy_map)) &&
                (bitmap_word(map,1u+k/32u)&(UINT32_C(1)<<(k%32u))))
                 return IFS_FS_CORRUPT;
         }
@@ -765,7 +790,7 @@ static int grow_commit(FfsTxn *t)
 }
 static int grow_map(FfsTxn *t,uint32_t n,FfsPatch **map,uint32_t *word,uint32_t *mask)
 {
-    if(n<s.growth_first || n>=s.v.blocks || n==s.v.root_block)
+    if(n<s.growth_first || n>=s.v.blocks || n==s.v.root_block || n==s.floppy_map)
         return IFS_FS_CORRUPT;
     uint32_t bit=n-2u;
     int rc=grow_patch(t,grow_metadata(bit/GROW_BITS),map);
@@ -783,7 +808,7 @@ static int grow_alloc(FfsTxn *t,FfsPatch **out)
     uint32_t n=start;
     do {
         if(s.io.cancelled && s.io.cancelled(s.io.context))return IFS_FS_BUSY;
-        if(n!=s.v.root_block) {
+        if(n!=s.v.root_block && n!=s.floppy_map) {
             FfsPatch *map;uint32_t word,mask;
             int rc=grow_map(t,n,&map,&word,&mask);
             if(rc!=IFS_FS_OK)return rc;
@@ -903,7 +928,7 @@ static int grow_append(void *volume,const IfsFfsDropInEntry *e,
             rc=grow_allocated(&t,number);if(rc!=IFS_FS_OK)goto done;
             rc=grow_patch(&t,number,&page);if(rc!=IFS_FS_OK)goto done;
         } else {
-            if(next<s.growth_first || next>=s.v.blocks ||
+            if(next<s.growth_first || next>=s.v.blocks || next==s.floppy_map ||
                next==number || next==e->block || next==s.v.root_block) {
                 rc=IFS_FS_CORRUPT;goto done;
             }
@@ -1140,11 +1165,13 @@ static int format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.mounted)return IFS_FS_BUSY;
-    if((variant!=0u && variant!=1u) || flags || h->logical_sector_bytes!=FORMAT_BLOCK ||
+    if((variant!=0u && variant!=1u) || flags ||
+       (h->logical_sector_bytes!=FORMAT_BLOCK && h->logical_sector_bytes!=4096u) ||
        h->volume_bytes%FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
     const uint64_t count=h->volume_bytes/FORMAT_BLOCK;
-    /* Bound initial qualification to 512-byte DOS1 media up to 2 GiB.
-     * Other geometry and DOS3/5 remain readable, but not format-enabled. */
+    /* The DOS1 block is 512 bytes even on a 4096-byte host sector.
+     * The exclusive writer serialises partial sector updates through
+     * Common V2. Relocation still requires a separate 512-byte marker. */
     if(count<1024u || count>4194304u)return IFS_FS_UNSUPPORTED;
     const uint32_t blocks=(uint32_t)count;
     const uint32_t root=(blocks+1u)/2u;
@@ -1500,6 +1527,12 @@ static int relocation_plan(void *volume,const char *path,uint32_t policy,void **
     *out=NULL;
     if(!live(volume) || !path || (policy!=0u && policy!=10u))return IFS_FS_INVALID;
     if(s.plan)return IFS_FS_BUSY;
+    if(!relocation_geometry(&s.io))return IFS_FS_UNSUPPORTED;
+    if(s.floppy_map || s.io.logical_sector_bytes==4096u) {
+        uint8_t marker[512];int pending=0;
+        int checked=relocation_marker(marker,&pending);
+        if(checked!=IFS_FS_OK || pending)return pending?IFS_FS_BUSY:checked;
+    }
     uint64_t errors=0u;
     int rc=integrity_check(volume,0u,&errors);
     if(rc!=IFS_FS_OK)return rc;
@@ -1590,6 +1623,51 @@ static void guarded_release_relocation_plan(void *volume,void *plan)
 static int relocation_sector(uint32_t block,const uint8_t *data)
 {
     return ifs_fs_host_write_bytes_v2(&s.io,(uint64_t)block*512u,data,512u);
+}
+/* Merge all updates to a 4Kn sector before writing that sector once.
+ * The locator in native block 1 can share sector zero with bitmaps. It
+ * remains byte-identical until the replayed metadata is durable and the
+ * complete filesystem has passed its ownership check. */
+static int relocation_apply(const uint32_t *targets,const uint8_t *images,uint32_t n)
+{
+    int rc=IFS_FS_OK;
+    if(s.io.logical_sector_bytes==512u) {
+        for(uint32_t i=0;i<n;++i) {
+            rc=relocation_sector(targets[i],images+(size_t)i*512u);
+            if(rc)return rc;
+        }
+        return rc;
+    }
+    const uint32_t sectors=s.v.blocks/8u;
+    size_t bytes=((size_t)sectors+n)*sizeof(uint32_t);
+    uint32_t *head=s.io.allocate(s.io.context,bytes);
+    if(!head)return IFS_FS_NO_MEMORY;
+    uint32_t *next=head+sectors;
+    memset(head,0xff,bytes);
+    for(uint32_t i=0;i<n;i++) {
+        uint32_t sector=targets[i]/8u;
+        if(sector>=sectors || targets[i]<2u){rc=IFS_FS_CORRUPT;goto done;}
+        next[i]=head[sector];head[sector]=i;
+    }
+    for(uint32_t i=0;i<n;i++) {
+        uint32_t sector=targets[i]/8u;
+        if(head[sector]==UINT32_MAX)continue;
+        uint64_t pos=(uint64_t)sector*4096u;
+        uint8_t all[4096],actual[4096];
+        rc=ifs_fs_host_read_bytes_v2(&s.io,pos,all,sizeof(all));
+        if(rc)break;
+        for(uint32_t j=head[sector];j!=UINT32_MAX;j=next[j])
+            memcpy(all+(targets[j]%8u)*512u,images+(size_t)j*512u,512u);
+        head[sector]=UINT32_MAX;
+        rc=ifs_fs_host_write_bytes_v2(&s.io,pos,all,sizeof(all));
+        if(rc)break;
+        rc=ifs_fs_host_read_bytes_v2(&s.io,pos,actual,sizeof(actual));
+        if(rc)break;
+        if(memcmp(actual,all,sizeof(all))){rc=IFS_FS_IO_ERROR;break;}
+    }
+done:
+    s.io.release(s.io.context,head);
+    return rc;
 }
 static int relocation_flush(void)
 {
@@ -1695,12 +1773,15 @@ static int relocation_replay(const uint8_t marker[512],uint64_t *repaired)
     const uint32_t blocks=bitmap_word(marker,6u),pages=bitmap_word(marker,7u);
     const uint32_t maps=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS;
     const uint32_t exts=maps>25u?(maps-25u+126u)/127u:0u;
-    const uint32_t fixed=grow_metadata(maps+exts-1u);
+    const uint32_t fixed=s.floppy_map?1u:grow_metadata(maps+exts-1u);
     if(!blocks || pages!=(blocks+71ull)/72u || records<pages ||
        records-pages>maps || start<=fixed || start>=s.v.blocks ||
        records>(s.v.blocks-start)/2u || dest<=fixed || dest>=s.v.blocks ||
        blocks>s.v.blocks-dest || file<=fixed || file>=s.v.blocks ||
-       file==s.v.root_block || bitmap_word(marker,10u)!=s.v.blocks ||
+       file==s.v.root_block || file==s.floppy_map ||
+       (s.floppy_map>=start && s.floppy_map-start<2u*records) ||
+       (s.floppy_map>=dest && s.floppy_map-dest<blocks) ||
+       bitmap_word(marker,10u)!=s.v.blocks ||
        bitmap_word(marker,11u)!=s.v.root_block ||
        (s.v.root_block>=start && s.v.root_block-start<2u*records) ||
        (s.v.root_block>=dest && s.v.root_block-dest<blocks) ||
@@ -1737,7 +1818,7 @@ static int relocation_replay(const uint8_t marker[512],uint64_t *repaired)
         targets[i]=target;memcpy(images+(size_t)i*512u,raw,512u);
         if(i<pages) {
             uint32_t count=blocks-logical;if(count>72u)count=72u;
-            if(target<=fixed || target!=expected_page ||
+            if(target<=fixed || target==s.floppy_map || target!=expected_page ||
                bitmap_word(raw,0u)!=(i?16u:2u) ||
                bitmap_word(raw,1u)!=target || bitmap_word(raw,2u)!=count ||
                bitmap_word(raw,127u)!=(uint32_t)-3 ||
@@ -1755,14 +1836,15 @@ static int relocation_replay(const uint8_t marker[512],uint64_t *repaired)
             }
         } else {
             /* Formatter's bitmap keys are contiguous around the root. */
-            uint32_t ordinal=target-2u-(target>s.v.root_block);
+            uint32_t ordinal=target==s.floppy_map?0u:target-2u-(target>s.v.root_block);
             if(ordinal>=maps || grow_metadata(ordinal)!=target) {
                 rc=IFS_FS_CORRUPT;goto done;
             }
             const uint64_t base=2u+(uint64_t)ordinal*GROW_BITS;
             for(uint32_t bit=0u;bit<GROW_BITS;++bit) {
                 const uint64_t block=base+bit;
-                if((block<=fixed || block==s.v.root_block || block>=s.v.blocks ||
+                if((block<=fixed || block==s.v.root_block || block==s.floppy_map ||
+                    (block>=s.v.blocks && !s.floppy_map) ||
                     (block>=dest && block-dest<blocks)) &&
                    (bitmap_word(raw,1u+bit/32u)&(UINT32_C(1)<<(bit%32u)))) {
                     rc=IFS_FS_CORRUPT;goto done;
@@ -1775,10 +1857,8 @@ static int relocation_replay(const uint8_t marker[512],uint64_t *repaired)
     if(rc!=IFS_FS_OK)goto done;
     /* After publication cancellation cannot abandon a half-applied
      * transaction. The durable locator survives every I/O failure. */
-    for(uint32_t i=0u;i<records;++i) {
-        rc=relocation_sector(targets[i],images+(size_t)i*512u);
-        if(rc!=IFS_FS_OK)goto done;
-    }
+    rc=relocation_apply(targets,images,records);
+    if(rc!=IFS_FS_OK)goto done;
     rc=relocation_flush();if(rc!=IFS_FS_OK)goto done;
     /* Validate the fully replayed native tree before clearing authority.
      * Temporarily allow only this internal check, not external operations. */
@@ -1911,7 +1991,8 @@ static int relocation_execute(void *volume,void *opaque,uint64_t *moved)
     if(!live(volume) || !opaque || opaque!=s.plan || s.plan->executed)
         return IFS_FS_INVALID;
     int rc=grow_profile(volume);if(rc!=IFS_FS_OK)return rc;
-    if(s.io.physical_sector_bytes!=512u)return IFS_FS_UNSUPPORTED;
+    if(!relocation_geometry(&s.io))
+        return IFS_FS_UNSUPPORTED;
     uint8_t marker[512];int pending=0;
     rc=relocation_marker(marker,&pending);
     if(rc!=IFS_FS_OK || pending)return rc!=IFS_FS_OK?rc:IFS_FS_BUSY;
@@ -1969,7 +2050,7 @@ static int relocation_recover(void *volume,uint32_t flags,uint64_t *repaired)
     if(!repaired)return IFS_FS_INVALID;
     *repaired=0u;
     if(!session_live(volume) || flags)return IFS_FS_INVALID;
-    if(s.io.logical_sector_bytes!=512u || s.io.physical_sector_bytes!=512u)
+    if(!relocation_geometry(&s.io))
         return IFS_FS_UNSUPPORTED;
     if((s.io.capabilities&IFS_FS_HOST_READ_ONLY) ||
        !(s.io.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
@@ -2007,6 +2088,29 @@ static int guarded_relocation_recover(void *volume,uint32_t flags,uint64_t *repa
 }
 #endif
 
+#ifndef IFS_FFS_FIRMWARE_BUILD
+/* Describe the canonical hosted format. Formatting still checks
+ * the actual host layout, sector size, alignment and write lease. */
+static int default_format_profile(IfsFsFormatProfileV2 *p)
+{
+    if(!p || p->structure_bytes<sizeof(*p))return IFS_FS_INVALID;
+    *p=(IfsFsFormatProfileV2){
+        .structure_bytes=sizeof(*p),.flags=IFS_FS_FORMAT_ACCEPTS_LABEL|IFS_FS_FORMAT_REQUIRE_CHECK,
+        .format_variant=1u,.probe_variant=1u,
+        .exact_block_bytes=FORMAT_BLOCK,.layout=IFS_FS_LAYOUT_MULTI_EXTENT,
+        .minimum_bytes=UINT64_C(512)*1024u,
+        .recommended_bytes=UINT64_C(64)*1024u*1024u,
+        .maximum_bytes=UINT64_C(2048)*1024u*1024u
+    };
+    return IFS_FS_OK;
+}
+static const IfsFsFormatProfileOpsV2 format_profile_group={
+    .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsFormatProfileOpsV2),
+             IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
+    .get_default=default_format_profile
+};
+#endif
+
 static const IfsFsVolumeOpsV2 volume_ops={
     .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsVolumeOpsV2),
              IFS_FS_GROUP_VOLUME,0u,
@@ -2026,6 +2130,9 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t id,
     if(minimum>IFS_FS_GROUP_ABI_V2 || maximum<IFS_FS_GROUP_ABI_V2)
         return NULL;
     if(id==IFS_FS_GROUP_CORE)return &core.header;
+#ifndef IFS_FFS_FIRMWARE_BUILD
+    if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.header;
+#endif
     if(id==IFS_FS_GROUP_VOLUME)return &volume_ops.header;
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_map_ops.header;
     if(id==IFS_FS_GROUP_ALLOCATION)return &allocation_ops.header;
@@ -2041,7 +2148,11 @@ static const IfsFsModuleApiV2 api={
     IFS_FS_PROFILE_HOSTED,
 #endif
     IFS_FS_GROUP_BIT(IFS_FS_GROUP_CORE)|
-        IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)|
+        IFS_FS_GROUP_BIT(IFS_FS_GROUP_VOLUME)
+#ifndef IFS_FFS_FIRMWARE_BUILD
+        | IFS_FS_GROUP_BIT(IFS_FS_GROUP_FORMAT_PROFILE)
+#endif
+        |
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION),query_group
 };
