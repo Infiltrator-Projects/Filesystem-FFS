@@ -103,4 +103,10 @@ int ifs_ffs_file_layout(const IfsFfsDropInVolume *,
 int ifs_ffs_relocation_blocks(const IfsFfsDropInVolume *,
     const IfsFfsDropInEntry *,uint32_t *data,uint32_t count,
     uint32_t *pages,uint32_t page_count);
+#define IFS_FFS_CAP_DOS7 UINT64_C(512)
+/* Internal, capacity-aware enumeration for long names. */
+int ifs_ffs_enumerate(const IfsFfsDropInVolume *, const IfsFfsDropInEntry *,
+                      IfsFfsDropInDirCursor *, IfsFfsDropInEntry *, uint8_t *, uint32_t);
+int ifs_ffs_name_valid(const IfsFfsDropInVolume *,const uint8_t *,uint32_t);
+uint32_t ifs_ffs_name_hash(const IfsFfsDropInVolume *,const uint8_t *,uint32_t);
 #endif

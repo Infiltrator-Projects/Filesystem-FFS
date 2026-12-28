@@ -91,6 +91,10 @@ jobs:
           set -euo pipefail
           cc -O2 -std=c11 -Wall -Wextra -Werror -Ilifecycle-headers/include tests/test_lifecycle.c -ldl -o "$RUNNER_TEMP/file-lifecycle"
           for profile in portable installed; do
+            driver_dir="$RUNNER_TEMP/$profile/System/Filesystems"
+            cc -O2 -std=c11 -Wall -Wextra -Werror -Ilifecycle-headers/include tests/test_ffs_common.c \
+                "$driver_dir/FFS.so" -Wl,-rpath,"$driver_dir" -o "$RUNNER_TEMP/check-$profile"
+            "$RUNNER_TEMP/check-$profile"
             for sector in 512 4096; do
               "$RUNNER_TEMP/file-lifecycle" "$RUNNER_TEMP/$profile/System/Filesystems/FFS.so" ffs "$sector"
             done

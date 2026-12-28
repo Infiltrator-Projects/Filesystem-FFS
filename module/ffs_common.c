@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Strict Common V2 over source-owned DOS1/3/5 FFS read/overwrite engines.
+ * Strict Common V2 over source-owned DOS1/3/5/7 FFS read/overwrite engines.
  * The canonical FFS drop-in engine owns all on-disk parsing and mutation.
  */
 #include "ffs_module.h"
 #include "../native/filesystems/ffs/core/ffs_primitives.h"
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_format_choices_v2.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -119,7 +120,7 @@ static int detect(const IfsFsHostRuntimeV2 *h,IfsFfsDropInVolume *found,
         return last_read_error!=IFS_FS_OK?
             last_read_error:IFS_FS_IO_ERROR;
     if(boot[0]!='D'||boot[1]!='O'||boot[2]!='S'||
-        (boot[3]!=1u&&boot[3]!=3u&&boot[3]!=5u))
+        (boot[3]!=1u&&boot[3]!=3u&&boot[3]!=5u&&boot[3]!=7u))
         return IFS_FS_NOT_FOUND;
     for(uint32_t size=512u;size<=32768u;size*=2u){
         IfsFfsDropInVolume v={0};
@@ -212,6 +213,7 @@ static int scan_free_bytes(uint64_t *out,uint32_t *keys,uint8_t *owners)
     if(bitmap_word(ptrs,words-50u)!=UINT32_MAX) {
         rc=IFS_FS_UNSUPPORTED;goto done;
     }
+    const uint32_t used=bitmap_word(ptrs,words-11u);
     rc=bitmap_remember(seen,capacity,s.v.root_block);
     if(rc!=IFS_FS_OK)goto done;
     uint32_t slot=words-49u,limit=words-24u;
@@ -270,6 +272,7 @@ static int scan_free_bytes(uint64_t *out,uint32_t *keys,uint8_t *owners)
     if(owners)
         for(size_t i=0;i<capacity;++i)
             if(seen[i])owners[seen[i]/8u]|=(uint8_t)(1u<<(seen[i]%8u));
+    if(s.variant==7u && used!=span-free_blocks){rc=IFS_FS_CORRUPT;goto done;}
     *out=free_blocks*bs;
     rc=IFS_FS_OK;
 done:
@@ -406,7 +409,7 @@ static int relocation_geometry(const IfsFsHostRuntimeV2 *h)
 static int relocation_marker(uint8_t marker[512],int *pending)
 {
     *pending=0;
-    if((s.variant!=1u && s.variant!=3u) || s.v.io.block_bytes!=512u)
+    if((s.variant!=1u && s.variant!=3u && s.variant!=5u && s.variant!=7u) || s.v.io.block_bytes!=512u)
         return IFS_FS_UNSUPPORTED;
     uint8_t boot[512];
     int rc=ifs_fs_host_read_bytes_v2(&s.io,0u,boot,sizeof(boot));
@@ -475,7 +478,7 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
            !bitmap_word(root,104u))s.floppy_map=881u;
     }
     s.handle=++s.generation;
-    info->variant=variant;info->max_name_bytes=60u;
+    info->variant=variant;info->max_name_bytes=s.variant==7u?212u:60u;
     info->block_bytes=s.v.io.block_bytes;
     info->total_bytes=s.v.io.volume_bytes;
     /* Permit forensic namespace reads on a damaged allocation map, but
@@ -526,7 +529,7 @@ static int guarded_unmount(void *volume)
 }
 
 static int utf8_to_latin1(const char *src,uint32_t length,
-                          uint8_t out[31],uint32_t *count) {
+                          uint8_t *out,uint32_t limit,uint32_t *count) {
     uint32_t i=0,n=0;
     while(i<length){
         unsigned char c=(unsigned char)src[i++];
@@ -536,7 +539,7 @@ static int utf8_to_latin1(const char *src,uint32_t length,
             if((b&0xc0u)!=0x80u)return IFS_FS_INVALID;
             c=(unsigned char)((c==0xc2u?0x80u:0xc0u)|(b&0x3fu));
         } else return IFS_FS_INVALID;
-        if(n>=30u)return IFS_FS_UNSUPPORTED;
+        if(n>=limit)return IFS_FS_UNSUPPORTED;
         out[n++]=c;
     }
     if(!n)return IFS_FS_INVALID;
@@ -550,10 +553,10 @@ static int path_entry(const char *path,IfsFfsDropInEntry *out,
     const char *p=path+1;
     if(!*p){*out=current;*basename=path;*name_len=1u;return IFS_FS_OK;}
     while(*p){
-        const char *start=p;uint8_t latin[31];uint32_t n;
+        const char *start=p;uint8_t latin[107];uint32_t n;
         while(*p&&*p!='/')++p;
         if(p==start)return IFS_FS_INVALID;
-        int r=utf8_to_latin1(start,(uint32_t)(p-start),latin,&n);
+        int r=utf8_to_latin1(start,(uint32_t)(p-start),latin,s.variant==7u?106u:30u,&n);
         if(r)return r;
         IfsFfsDropInEntry next={0};
         r=m->lookup(&s.v,&current,latin,n,&next);
@@ -587,7 +590,7 @@ static int convert_name(const uint8_t *latin,uint32_t n,char *out,uint32_t cap,
 }
 static int fill(IfsFsEntryV2 *out,const IfsFfsDropInEntry *e,
                 const char *name,uint32_t n) {
-    uint8_t raw[31];uint32_t chars;
+    uint8_t raw[107];uint32_t chars;
     if(!out||out->structure_bytes<sizeof(*out)||!out->name||
        !out->name_capacity)return IFS_FS_INVALID;
     int r=IFS_FS_OK;
@@ -595,7 +598,7 @@ static int fill(IfsFsEntryV2 *out,const IfsFfsDropInEntry *e,
         if(out->name_capacity<2u)return IFS_FS_NO_SPACE;
         out->name[0]='/';out->name[1]=0;out->name_bytes=1u;
     }else{
-        r=utf8_to_latin1(name,n,raw,&chars);
+        r=utf8_to_latin1(name,n,raw,s.variant==7u?106u:30u,&chars);
         if(r)return r;
         r=convert_name(raw,chars,out->name,out->name_capacity,&out->name_bytes);
         if(r)return r;
@@ -620,21 +623,20 @@ static int guarded_stat_path(void *volume,const char *path,IfsFsEntryV2 *out)
 
 static int nth(void *volume,const char *dir,uint32_t index,IfsFsEntryV2 *out){
     IfsFfsDropInEntry parent={0},e={0};
-    const char *name;uint32_t n;uint8_t raw[31];uint32_t length=0;
+    const char *name;uint32_t n;uint8_t raw[107];uint32_t length=0;
     IfsFfsDropInDirCursor cursor={0};
     if(!live(volume))return IFS_FS_INVALID;
     last_read_error=IFS_FS_OK;
     int r=path_entry(dir,&parent,&name,&n);
     if(r)return r;
-    const IfsFfsDropInModule *m=ifs_ffs_native_read_ops();
     for(uint32_t i=0;i<=index;++i) {
-        r=m->next(&s.v,&parent,&cursor,&e,raw);
+        r=ifs_ffs_enumerate(&s.v,&parent,&cursor,&e,raw,sizeof(raw));
         if(r)return r==1?IFS_FS_END:
             last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
         if(i==UINT32_MAX)return IFS_FS_INVALID;
     }
-    while(length<31u && raw[length])++length;
-    if(length==31u)return IFS_FS_CORRUPT;
+    while(length<sizeof(raw) && raw[length])++length;
+    if(length==sizeof(raw))return IFS_FS_CORRUPT;
     if(!out||out->structure_bytes<sizeof(*out)||!out->name||
        !out->name_capacity)return IFS_FS_INVALID;
     r=convert_name(raw,length,out->name,out->name_capacity,&out->name_bytes);
@@ -672,7 +674,7 @@ static int guarded_read_file(void *volume,const char *path,uint64_t offset,
 }
 
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-/* Native DOS1/DOS3 creation/growth on the formatter's 512-byte layout.
+/* Native DOS1/DOS3/DOS5/DOS7 creation/growth on the formatter's 512-byte layout.
  * Stage full blocks, including bitmap and checksummed header changes,
  * so ordinary write/flush errors can restore attempted blocks. This is
  * not a power-loss journal; failed rollback disables further mutation.
@@ -683,6 +685,7 @@ typedef struct {
     FfsPatch local[GROW_PATCHES],*p;
     unsigned count,capacity;
     uint32_t hint;
+    int32_t allocation_delta;
 } FfsTxn;
 static void grow_word(uint8_t *p,uint32_t i,uint32_t n)
 {
@@ -705,6 +708,7 @@ static uint32_t grow_metadata(uint32_t ordinal)
  * A foreign bitmap placement remains readable, but cannot use this
  * bounded writer. Never allocate a root, bitmap or bitmap-extension
  * block even if malformed media advertises it as free. */
+static int integrity_check(void *volume,uint32_t flags,uint64_t *errors);
 static int grow_profile(void *volume)
 {
     if(!live(volume))return IFS_FS_INVALID;
@@ -712,7 +716,7 @@ static int grow_profile(void *volume)
        !(s.io.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(s.io.capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.write_fault)return IFS_FS_IO_ERROR;
-    if((s.variant!=1u && s.variant!=3u) || s.v.io.block_bytes!=GROW_BS ||
+    if((s.variant!=1u && s.variant!=3u && s.variant!=5u && s.variant!=7u) || s.v.io.block_bytes!=GROW_BS ||
        (s.io.logical_sector_bytes!=GROW_BS && s.io.logical_sector_bytes!=4096u) ||
        s.v.blocks>4194304u ||
        s.v.hash_size!=72u)return IFS_FS_UNSUPPORTED;
@@ -745,6 +749,11 @@ static int grow_profile(void *volume)
                 return IFS_FS_CORRUPT;
         }
     }
+    if(s.variant==5u || s.variant==7u) {
+        uint64_t errors=0u;
+        rc=integrity_check(volume,0u,&errors);
+        if(rc || errors)return rc?rc:IFS_FS_CORRUPT;
+    }
     s.growth_first=last+1u;s.growth_hint=s.growth_first;
     s.growth_ready=1;return IFS_FS_OK;
 }
@@ -771,6 +780,16 @@ static int grow_patch(FfsTxn *t,uint32_t n,FfsPatch **out)
 static int grow_commit(FfsTxn *t)
 {
     unsigned attempted=0;int rc=IFS_FS_OK;
+    if(s.variant==7u && t->allocation_delta) {
+        FfsPatch *root;
+        rc=grow_patch(t,s.v.root_block,&root);if(rc)return rc;
+        if(!bitmap_checksum(root->now,128u) ||
+           bitmap_word(root->now,124u)!=UINT32_C(0x444f5307))return IFS_FS_CORRUPT;
+        int64_t used=(int64_t)bitmap_word(root->now,117u)+t->allocation_delta;
+        if(used<1 || used>(int64_t)s.v.blocks-2)return IFS_FS_CORRUPT;
+        grow_word(root->now,117u,(uint32_t)used);
+        grow_checksum(root->now,5);root->dirty=1;
+    }
     for(unsigned i=0;i<t->count;++i) {
         FfsPatch *p=&t->p[i];
         if(!p->dirty)continue;
@@ -823,7 +842,7 @@ static int grow_alloc(FfsTxn *t,FfsPatch **out)
                 map->dirty=1;
                 rc=grow_patch(t,n,out);if(rc!=IFS_FS_OK)return rc;
                 memset((*out)->now,0,512u);(*out)->dirty=1;
-                t->hint=n+1u;return IFS_FS_OK;
+                ++t->allocation_delta;t->hint=n+1u;return IFS_FS_OK;
             }
         }
         if(++n==s.v.blocks)n=s.growth_first;
@@ -837,6 +856,120 @@ static int grow_allocated(FfsTxn *t,uint32_t n)
     if(rc!=IFS_FS_OK)return rc;
     return bitmap_word(map->now,word)&mask?IFS_FS_CORRUPT:IFS_FS_OK;
 }
+/* DCFS directory cache. The hash chains remain authoritative. Keep
+ * the redundant records in the same staged mutation as their headers. */
+static int release_block(FfsTxn *,uint32_t);
+static int dc_record(uint8_t out[80],const uint8_t *h,uint32_t *length)
+{
+    uint32_t n=h[432],c=h[328],type=bitmap_word(h,127u);
+    if(!n || n>30u || c>79u || (type!=2u && type!=(uint32_t)-3) ||
+       bitmap_word(h,0u)!=2u || !bitmap_checksum(h,128u))return IFS_FS_CORRUPT;
+    if(c>22u)c=22u;
+    *length=(26u+n+c)&~1u;
+    memset(out,0,*length);
+    grow_word(out,0u,bitmap_word(h,1u));
+    if(type==(uint32_t)-3)grow_word(out,1u,bitmap_word(h,81u));
+    grow_word(out,2u,bitmap_word(h,80u));
+    grow_word(out,3u,bitmap_word(h,79u));
+    for(unsigned j=0;j<3u;++j) {
+        out[16u+2u*j]=h[422u+4u*j];
+        out[17u+2u*j]=h[423u+4u*j];
+    }
+    out[22]=(uint8_t)type;out[23]=(uint8_t)n;
+    memcpy(out+24u,h+433u,n);
+    out[24u+n]=(uint8_t)c;memcpy(out+25u+n,h+329u,c);
+    return IFS_FS_OK;
+}
+static int dc_page(const uint8_t *b,uint32_t key,uint32_t dir)
+{
+    return key>=2u && key<s.v.blocks && key!=dir &&
+        bitmap_word(b,0u)==33u && bitmap_word(b,1u)==key &&
+        bitmap_word(b,2u)==dir && bitmap_word(b,3u)<=18u &&
+        bitmap_checksum(b,128u);
+}
+static uint32_t dc_length(const uint8_t *b,uint32_t at)
+{
+    if(at>512u-26u)return 0;
+    uint32_t n=b[at+23u];
+    if(!n || n>30u || at+25u+n>512u)return 0;
+    uint32_t c=b[at+24u+n],length=(26u+n+c)&~1u;
+    return c<=22u && at+length<=512u?length:0u;
+}
+static int dc_new(FfsTxn *t,uint32_t dir,FfsPatch **page)
+{
+    int rc=grow_alloc(t,page);if(rc)return rc;
+    FfsPatch *p=*page;
+    grow_word(p->now,0,33u);grow_word(p->now,1,p->number);
+    grow_word(p->now,2,dir);grow_checksum(p->now,5);
+    return IFS_FS_OK;
+}
+/* Read the staged value first when renaming in the same directory. */
+static int dc_read(FfsTxn *t,uint32_t key,uint8_t b[512])
+{
+    for(unsigned i=0;i<t->count;++i)if(t->p[i].number==key) {
+        memcpy(b,t->p[i].now,512u);return IFS_FS_OK;
+    }
+    return bitmap_read(key,b);
+}
+static int dc_change(FfsTxn *t,const FfsPatch *file,int insert)
+{
+    const uint8_t *h=insert?file->now:file->old;
+    uint32_t dir=bitmap_word(h,125u),length=0;
+    uint8_t record[80],b[512];
+    int rc=dc_record(record,h,&length);if(rc)return rc;
+    rc=dc_read(t,dir,b);if(rc)return rc;
+    if(bitmap_word(b,0)!=2u || !bitmap_checksum(b,128u))return IFS_FS_CORRUPT;
+    uint32_t key=bitmap_word(b,126u),prior=0u;
+    for(uint32_t hops=0;key && hops<=IFS_FFS_MAX_DIRECTORY_ENTRIES;++hops) {
+        if(s.io.cancelled && s.io.cancelled(s.io.context))return IFS_FS_BUSY;
+        rc=dc_read(t,key,b);if(rc)return rc;
+        if(!dc_page(b,key,dir))return IFS_FS_CORRUPT;
+        uint32_t count=bitmap_word(b,3),next=bitmap_word(b,4),at=24u,hit=0u;
+        for(uint32_t j=0;j<count;++j) {
+            uint32_t size=dc_length(b,at);
+            if(!size)return IFS_FS_CORRUPT;
+            if(bitmap_word(b+at,0)==file->number) {
+                if(insert || hit || size!=length ||
+                   memcmp(b+at,record,25u+record[23]+record[24u+record[23]]))
+                    return IFS_FS_CORRUPT;
+                hit=at;
+            }
+            at+=size;
+        }
+        FfsPatch *p;
+        if(hit) {
+            if(count==1u && prior) {
+                rc=grow_patch(t,prior,&p);if(rc)return rc;
+                grow_word(p->now,4,next);grow_checksum(p->now,5);p->dirty=1;
+                return release_block(t,key);
+            }
+            rc=grow_patch(t,key,&p);if(rc)return rc;
+            memcpy(p->now+hit,b+hit+length,at-hit-length);
+            memset(p->now+at-length,0,length);grow_word(p->now,3,count-1u);
+            grow_checksum(p->now,5);p->dirty=1;
+            return IFS_FS_OK;
+        }
+        if(insert && (at+length<=512u || !next)) {
+            rc=grow_patch(t,key,&p);if(rc)return rc;
+            if(at+length>512u) {
+                FfsPatch *new_page;
+                rc=dc_new(t,dir,&new_page);if(rc)return rc;
+                grow_word(p->now,4,new_page->number);grow_checksum(p->now,5);p->dirty=1;
+                p=new_page;at=24u;count=0u;
+            }
+            memcpy(p->now+at,record,length);grow_word(p->now,3,count+1u);
+            grow_checksum(p->now,5);p->dirty=1;
+            return IFS_FS_OK;
+        }
+        prior=key;key=next;
+    }
+    return IFS_FS_CORRUPT;
+}
+static int dc_update(FfsTxn *t,FfsPatch *file,int remove)
+{
+    int rc=dc_change(t,file,0);
+    return rc || remove ? rc : dc_change(t,file,1);
+}
 static int grow_create(void *volume,const char *path,uint32_t type)
 {
     if(s.plan)return IFS_FS_BUSY;
@@ -847,12 +980,12 @@ static int grow_create(void *volume,const char *path,uint32_t type)
     const char *slash=strrchr(path,'/');
     const char *leaf=slash+1;
     const size_t bytes=strlen(leaf);
-    if(!bytes || bytes>60u || !strcmp(leaf,".") || !strcmp(leaf,".."))
+    if(!bytes || bytes>(s.variant==7u?212u:60u) || !strcmp(leaf,".") || !strcmp(leaf,".."))
         return IFS_FS_INVALID;
-    uint8_t name[31];uint32_t n;
-    rc=utf8_to_latin1(leaf,(uint32_t)bytes,name,&n);
+    uint8_t name[107];uint32_t n;
+    rc=utf8_to_latin1(leaf,(uint32_t)bytes,name,s.variant==7u?106u:30u,&n);
     if(rc!=IFS_FS_OK)return rc;
-    if(ifs_ffs_validate_name(name,n,1)!=IFS_FFS_NAME_OK)return IFS_FS_INVALID;
+    if(!ifs_ffs_name_valid(&s.v,name,n))return IFS_FS_INVALID;
     const IfsFfsDropInModule *native=ifs_ffs_native_read_ops();
     IfsFfsDropInEntry parent=native->root(&s.v),found={0};
     last_read_error=IFS_FS_OK;
@@ -885,16 +1018,23 @@ static int grow_create(void *volume,const char *path,uint32_t type)
         rc=IFS_FS_CORRUPT;goto done;
     }
     rc=grow_alloc(&t,&file);if(rc!=IFS_FS_OK)goto done;
-    const uint32_t bucket=ifs_ffs_directory_hash(name,n,72u,s.variant==3u);
+    const uint32_t bucket=ifs_ffs_name_hash(&s.v,name,n);
     grow_word(file->now,0,2u);grow_word(file->now,1,file->number);
     grow_word(file->now,124,bitmap_word(dir->now,6u+bucket));
     grow_word(file->now,125,parent.block);
     /* A user directory is a native T_SHORT/ST_USERDIR hash table. The
      * zeroed allocation has no children, unlike a regular file header. */
     grow_word(file->now,127,type==IFS_FS_ENTRY_DIRECTORY?2u:(uint32_t)-3);
-    file->now[432]=(uint8_t)n;memcpy(file->now+433,name,n);
+    const uint32_t base=s.variant==7u?328u:432u;
+    file->now[base]=(uint8_t)n;memcpy(file->now+base+1u,name,n);
+    if(s.variant==5u && type==IFS_FS_ENTRY_DIRECTORY) {
+        FfsPatch *cache;
+        rc=dc_new(&t,file->number,&cache);if(rc)goto done;
+        grow_word(file->now,126u,cache->number);
+    }
     grow_checksum(file->now,5);file->dirty=1;
     grow_word(dir->now,6u+bucket,file->number);grow_checksum(dir->now,5);dir->dirty=1;
+    if(s.variant==5u) {rc=dc_change(&t,file,1);if(rc)goto done;}
     rc=grow_commit(&t);
 done:
     grow_release(&t);return rc;
@@ -970,7 +1110,9 @@ static int grow_append(void *volume,const IfsFfsDropInEntry *e,
         pos+=n;src+=n;len-=n;
     }
     grow_word(header->now,81,(uint32_t)pos);grow_checksum(header->now,5);
-    header->dirty=1;rc=grow_commit(&t);
+    header->dirty=1;
+    if(s.variant==5u) {rc=dc_update(&t,header,0);if(rc)goto done;}
+    rc=grow_commit(&t);
 done:
     grow_release(&t);return rc;
 }
@@ -998,7 +1140,6 @@ static int write_file(void *volume,const char *path,uint64_t offset,
     return r==0?IFS_FS_OK:IFS_FS_IO_ERROR;
 }
 
-static int integrity_check(void *volume,uint32_t flags,uint64_t *errors);
 static int release_block(FfsTxn *t,uint32_t block)
 {
     FfsPatch *map;uint32_t word,mask;
@@ -1006,6 +1147,7 @@ static int release_block(FfsTxn *t,uint32_t block)
     uint32_t value=bitmap_word(map->now,word);
     if(value&mask)return IFS_FS_CORRUPT;
     grow_word(map->now,word,value|mask);grow_checksum(map->now,0);map->dirty=1;
+    --t->allocation_delta;
     if(block<t->hint)t->hint=block;
     return IFS_FS_OK;
 }
@@ -1048,9 +1190,10 @@ static int shrink_chain(FfsTxn *t,FfsPatch *header,uint32_t size,int removing)
 /* Remove the old hash-chain link without modifying unrelated entries. */
 static int unlink_header(FfsTxn *t,FfsPatch *header)
 {
-    uint32_t parent=bitmap_word(header->now,125),n=header->now[432];
-    if(!n||n>30u)return IFS_FS_CORRUPT;
-    uint32_t field=6u+ifs_ffs_directory_hash(header->now+433,n,72u,s.variant==3u);
+    const uint32_t base=s.variant==7u?328u:432u;
+    uint32_t parent=bitmap_word(header->now,125),n=header->now[base];
+    if(!ifs_ffs_name_valid(&s.v,header->now+base+1u,n))return IFS_FS_CORRUPT;
+    uint32_t field=6u+ifs_ffs_name_hash(&s.v,header->now+base+1u,n);
     uint32_t prior=parent;
     for(unsigned i=0;i<=IFS_FFS_MAX_DIRECTORY_ENTRIES;i++){
         uint8_t raw[512];int rc=bitmap_read(prior,raw);if(rc)return rc;
@@ -1066,6 +1209,44 @@ static int unlink_header(FfsTxn *t,FfsPatch *header)
     }
     return IFS_FS_CORRUPT;
 }
+/* LNFS stores the comment directly after the variable length name.
+ * Preserve its content and DateStamp when a rename crosses the boundary
+ * between the 112-byte NaC area and a separate T_COMMENT block. */
+static int lnfs_rename(FfsTxn *t,FfsPatch *h,const uint8_t *name,uint32_t n)
+{
+    uint8_t *area=h->now+328;
+    if(area[0]>106u)return IFS_FS_CORRUPT;
+    uint32_t key=bitmap_word(h->now,110u);
+    uint8_t data[80];
+    FfsPatch *extra=NULL;
+    int rc;
+    if(key) {
+        rc=grow_patch(t,key,&extra);if(rc)return rc;
+        if(!bitmap_checksum(extra->now,128u) || bitmap_word(extra->now,0u)!=64u ||
+           bitmap_word(extra->now,1u)!=key || bitmap_word(extra->now,2u)!=h->number ||
+           extra->now[24]>79u)return IFS_FS_CORRUPT;
+        memcpy(data,extra->now+24,1u+extra->now[24]);
+    } else {
+        const uint32_t at=1u+area[0];
+        if(area[at]>79u || at+1u+area[at]>112u)return IFS_FS_CORRUPT;
+        memcpy(data,area+at,1u+area[at]);
+    }
+    memset(area,0,112u);
+    area[0]=(uint8_t)n;memcpy(area+1u,name,n);
+    if(n+data[0]+2u<=112u) {
+        memcpy(area+1u+n,data,1u+data[0]);
+        if(key) {rc=release_block(t,key);if(rc)return rc;}
+        grow_word(h->now,110u,0u);
+    } else if(!key) {
+        rc=grow_alloc(t,&extra);if(rc)return rc;
+        grow_word(extra->now,0,64u);grow_word(extra->now,1,extra->number);
+        grow_word(extra->now,2,h->number);
+        memcpy(extra->now+24u,data,1u+data[0]);
+        grow_checksum(extra->now,5);extra->dirty=1;
+        grow_word(h->now,110u,extra->number);
+    }
+    return IFS_FS_OK;
+}
 static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
 {
     int rc;
@@ -1073,12 +1254,12 @@ static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
     const char *slash=strrchr(path,'/');
     const char *leaf=slash+1;
     const size_t bytes=strlen(leaf);
-    if(!bytes || bytes>60u || !strcmp(leaf,".") || !strcmp(leaf,".."))
+    if(!bytes || bytes>(s.variant==7u?212u:60u) || !strcmp(leaf,".") || !strcmp(leaf,".."))
         return IFS_FS_INVALID;
-    uint8_t name[31];uint32_t n;
-    rc=utf8_to_latin1(leaf,(uint32_t)bytes,name,&n);
+    uint8_t name[107];uint32_t n;
+    rc=utf8_to_latin1(leaf,(uint32_t)bytes,name,s.variant==7u?106u:30u,&n);
     if(rc!=IFS_FS_OK)return rc;
-    if(ifs_ffs_validate_name(name,n,1)!=IFS_FFS_NAME_OK)return IFS_FS_INVALID;
+    if(!ifs_ffs_name_valid(&s.v,name,n))return IFS_FS_INVALID;
     const IfsFfsDropInModule *native=ifs_ffs_native_read_ops();
     IfsFfsDropInEntry parent=native->root(&s.v),found={0};
     last_read_error=IFS_FS_OK;
@@ -1101,10 +1282,15 @@ static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
     if(rc&&rc!=1)return last_read_error?last_read_error:IFS_FS_CORRUPT;
     if((rc=unlink_header(t,header)))return rc;
     FfsPatch *dir;rc=grow_patch(t,parent.block,&dir);if(rc)return rc;
-    uint32_t slot=6u+ifs_ffs_directory_hash(name,n,72u,s.variant==3u);
+    uint32_t slot=6u+ifs_ffs_name_hash(&s.v,name,n);
     grow_word(header->now,124,bitmap_word(dir->now,slot));
     grow_word(header->now,125,parent.block);
-    header->now[432]=(uint8_t)n;memset(header->now+433,0,30u);memcpy(header->now+433,name,n);
+    if(s.variant==7u) {
+        rc=lnfs_rename(t,header,name,n);if(rc)return rc;
+    } else {
+        header->now[432]=(uint8_t)n;
+        memset(header->now+433,0,30u);memcpy(header->now+433,name,n);
+    }
     grow_checksum(header->now,5);header->dirty=1;
     grow_word(dir->now,slot,header->number);grow_checksum(dir->now,5);dir->dirty=1;
     return IFS_FS_OK;
@@ -1114,14 +1300,17 @@ static int stage_regular(const IfsFfsDropInEntry *e,const char *to,uint32_t size
 {
     FfsTxn t={.hint=s.growth_hint};
     /* One entry per bitmap plus header, retained list and hash edits. */
-    t.capacity=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS+8u;
+    t.capacity=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS+12u;
     t.p=s.io.allocate(s.io.context,(size_t)t.capacity*sizeof(*t.p));
     if(!t.p)return IFS_FS_NO_MEMORY;
     FfsPatch *file;
     int rc=grow_patch(&t,e->block,&file);
     if(!rc&&op==IFS_FS_CORE_RENAME)rc=rename_header(&t,file,to);
     if(!rc&&op==IFS_FS_CORE_REMOVE)rc=unlink_header(&t,file);
+    if(!rc&&op==IFS_FS_CORE_REMOVE&&s.variant==7u&&bitmap_word(file->now,110u))
+        rc=release_block(&t,bitmap_word(file->now,110u));
     if(!rc&&op!=IFS_FS_CORE_RENAME)rc=shrink_chain(&t,file,size,op==IFS_FS_CORE_REMOVE);
+    if(!rc && s.variant==5u)rc=dc_update(&t,file,op==IFS_FS_CORE_REMOVE);
     if(!rc)rc=grow_commit(&t);
     grow_release(&t);s.io.release(s.io.context,t.p);
     return rc;
@@ -1181,7 +1370,7 @@ static int v2_query_volume(void *volume,IfsFsVolumeInfoV2 *info){
         return IFS_FS_INVALID;
     info->variant=s.variant;
     info->block_bytes=s.v.io.block_bytes;
-    info->max_name_bytes=60u;
+    info->max_name_bytes=s.variant==7u?212u:60u;
     info->total_bytes=s.v.io.volume_bytes;
     return measured_free_bytes(&info->free_bytes);
 }
@@ -1303,7 +1492,7 @@ static const IfsFsCoreOpsV2 core={
 #endif
 };
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-/* DOS1/DOS3 empty-volume formatter. The FFS provider owns all disk structures;
+/* DOS1/DOS3/DOS5/DOS7 empty-volume formatter. The FFS provider owns all disk structures;
  * callers supply only a verified, exclusive Common V2 host. The bitmap
  * geometry is the same as the repository's original FFS fixture codec.
  * Publish the boot identity last, after root and allocation metadata. */
@@ -1341,7 +1530,7 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.mounted)return IFS_FS_BUSY;
-    if((variant!=0u && variant!=1u && variant!=3u) || flags ||
+    if((variant!=0u && variant!=1u && variant!=3u && variant!=5u && variant!=7u) || flags ||
        (h->logical_sector_bytes!=FORMAT_BLOCK && h->logical_sector_bytes!=4096u) ||
        h->volume_bytes%FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
     const uint64_t count=h->volume_bytes/FORMAT_BLOCK;
@@ -1354,13 +1543,13 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     const uint32_t maps=(blocks-2u+FORMAT_MAP_BITS-1u)/FORMAT_MAP_BITS;
     const uint32_t extensions=maps>FORMAT_DIRECT_MAPS?
         (maps-FORMAT_DIRECT_MAPS+FORMAT_EXTENSION_MAPS-1u)/FORMAT_EXTENSION_MAPS:0u;
-    const uint32_t last=format_metadata_block(maps+extensions-1u,root);
+    const uint32_t last=format_metadata_block(maps+extensions+(variant==5u)-1u,root);
     if(last>=blocks)return IFS_FS_UNSUPPORTED;
     uint8_t name[31]={0};
     uint32_t name_bytes=0u;
     if(label && *label) {
         const size_t bytes=strlen(label);
-        if(bytes>60u || utf8_to_latin1(label,(uint32_t)bytes,name,&name_bytes)!=IFS_FS_OK)
+        if(bytes>60u || utf8_to_latin1(label,(uint32_t)bytes,name,30u,&name_bytes)!=IFS_FS_OK)
             return IFS_FS_INVALID;
         for(uint32_t i=0u;i<name_bytes;++i)
             if(name[i]<32u || name[i]==':')return IFS_FS_INVALID;
@@ -1404,13 +1593,25 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
             block,sizeof(block));
         if(rc!=IFS_FS_OK)return rc;
     }
+    if(variant==5u) {
+        memset(block,0,sizeof(block));format_word(block,0u,33u);
+        format_word(block,1u,last);format_word(block,2u,root);
+        format_checksum(block,5u);
+        rc=ifs_fs_host_write_bytes_v2(h,(uint64_t)last*FORMAT_BLOCK,block,sizeof(block));
+        if(rc)return rc;
+    }
     memset(block,0,sizeof(block));
+    if(variant==5u)format_word(block,126u,last);
     format_word(block,0u,2u); /* primary header type */
     format_word(block,3u,72u); /* directory hash buckets */
     format_word(block,78u,UINT32_MAX); /* valid allocation bitmap */
     for(uint32_t i=0u;i<maps && i<FORMAT_DIRECT_MAPS;++i)
         format_word(block,79u+i,format_metadata_block(i,root));
     if(extensions)format_word(block,104u,format_metadata_block(maps,root));
+    if(variant==7u) {
+        format_word(block,117u,maps+extensions+1u);
+        format_word(block,124u,UINT32_C(0x444f5307));
+    }
     block[432]=(uint8_t)name_bytes;
     memcpy(block+433,name,name_bytes);
     format_word(block,127u,1u); /* root secondary type */
@@ -1419,7 +1620,7 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
 
-    memcpy(boot,"DOS",3u);boot[3]=variant==3u?3u:1u;
+    memcpy(boot,"DOS",3u);boot[3]=(uint8_t)(variant?variant:1u);
     format_word(boot,2u,root);
     /* Amiga boot blocks use end-around-carry addition, unlike the
      * ordinary metadata block checksum. */
@@ -1471,14 +1672,10 @@ static int volume_label(void *handle,char *out,uint32_t capacity,uint32_t *bytes
     return v2_leave_operation(convert_name(raw,length,out,capacity,bytes));
 }
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-/* Native read-only ownership verification. FFS DOS1 and DOS3 use a
- * checksum-protected hash tree and bitmap, without directory-cache blocks.
- * Every reachable regular file, directory and continuation block must be
- * uniquely owned and every bitmap allocation must have an owner. This
- * intentionally refuses unimplemented directory-cache/special-object
- * layouts rather than certifying an incomplete walk. */
+/* Check all native allocations, including DCFS caches and LNFS comments. */
 typedef struct {
     uint8_t *owners;
+    uint8_t *cached;
     int status;
 } FfsIntegrity;
 static int integrity_claim(void *opaque,uint32_t block)
@@ -1497,20 +1694,68 @@ static int integrity_claim(void *opaque,uint32_t block)
     c->owners[block/8u]|=mask;
     return 0;
 }
+/* Validate cache ownership and the complete record set without
+ * assuming the same iteration order in the cache and the hash table. */
+static int dc_verify(FfsIntegrity *c,uint32_t dir,uint32_t *entries)
+{
+    uint8_t b[512],h[512],expected[80];
+    if(s.v.io.block_bytes!=512u)return IFS_FS_UNSUPPORTED;
+    int rc=bitmap_read(dir,b);if(rc)return rc;
+    uint32_t key=bitmap_word(b,126u);
+    if(!key)return IFS_FS_CORRUPT;
+    while(key) {
+        if(integrity_claim(c,key))return c->status;
+        rc=bitmap_read(key,b);if(rc)return rc;
+        if(!dc_page(b,key,dir))return IFS_FS_CORRUPT;
+        uint32_t at=24;
+        for(uint32_t j=0;j<bitmap_word(b,3u);++j) {
+            uint32_t size=dc_length(b,at),length;
+            if(!size || ++*entries>IFS_FFS_MAX_DIRECTORY_ENTRIES)return IFS_FS_CORRUPT;
+            uint32_t child=bitmap_word(b+at,0);
+            if(child<2u || child>=s.v.blocks || child==dir ||
+               (c->cached[child/8u]&(1u<<(child%8u))))return IFS_FS_CORRUPT;
+            rc=bitmap_read(child,h);if(rc)return rc;
+            if(bitmap_word(h,1u)!=child || bitmap_word(h,125u)!=dir ||
+               dc_record(expected,h,&length)!=IFS_FS_OK || length!=size ||
+               memcmp(b+at,expected,25u+expected[23]+expected[24u+expected[23]]))
+                return IFS_FS_CORRUPT;
+            c->cached[child/8u]|=(uint8_t)(1u<<(child%8u));
+            at+=size;
+        }
+        key=bitmap_word(b,4u);
+    }
+    return IFS_FS_OK;
+}
 static int integrity_directory(FfsIntegrity *c,const IfsFfsDropInEntry *dir,
                                unsigned depth)
 {
     if(depth>64u)return IFS_FS_UNSUPPORTED;
-    const IfsFfsDropInModule *native=ifs_ffs_native_read_ops();
+    uint32_t remaining=0u;
+    if(s.variant==5u) {
+        int rc=dc_verify(c,dir->block,&remaining);if(rc)return rc;
+    }
     IfsFfsDropInDirCursor cursor={0};
     for(;;) {
-        IfsFfsDropInEntry child={0};uint8_t name[31];
+        IfsFfsDropInEntry child={0};uint8_t name[107];
         if(s.io.cancelled && s.io.cancelled(s.io.context))return IFS_FS_BUSY;
         last_read_error=IFS_FS_OK;
-        int rc=native->next(&s.v,dir,&cursor,&child,name);
-        if(rc==1)return IFS_FS_OK;
+        int rc=ifs_ffs_enumerate(&s.v,dir,&cursor,&child,name,sizeof(name));
+        if(rc==1)return remaining?IFS_FS_CORRUPT:IFS_FS_OK;
         if(rc)return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
         if(integrity_claim(c,child.block))return c->status;
+        if(s.variant==5u) {
+            if(!remaining || !(c->cached[child.block/8u]&(1u<<(child.block%8u))))
+                return IFS_FS_CORRUPT;
+            --remaining;
+        }
+        if(s.variant==7u) {
+            uint8_t pointer[4];
+            const uint64_t off=((uint64_t)child.block+1u)*s.v.io.block_bytes-72u;
+            rc=ifs_fs_host_read_bytes_v2(&s.io,off,pointer,sizeof(pointer));
+            if(rc)return rc;
+            uint32_t extra=bitmap_word(pointer,0u);
+            if(extra && integrity_claim(c,extra))return c->status;
+        }
         if(child.type==IFS_FFS_DIRECTORY) {
             rc=integrity_directory(c,&child,depth+1u);
             if(rc!=IFS_FS_OK)return rc;
@@ -1527,7 +1772,7 @@ static int integrity_check(void *volume,uint32_t flags,uint64_t *errors)
     if(!errors)return IFS_FS_INVALID;
     *errors=0u;
     if(!live(volume))return IFS_FS_INVALID;
-    if(flags || (s.variant!=1u && s.variant!=3u))return IFS_FS_UNSUPPORTED;
+    if(flags || (s.variant!=1u && s.variant!=3u && s.variant!=5u && s.variant!=7u))return IFS_FS_UNSUPPORTED;
     if(s.write_fault)return IFS_FS_IO_ERROR;
     const uint32_t bs=s.v.io.block_bytes,words=bs/4u,bits=(words-1u)*32u;
     const uint64_t span=(uint64_t)s.v.blocks-2u;
@@ -1537,14 +1782,16 @@ static int integrity_check(void *volume,uint32_t flags,uint64_t *errors)
         return IFS_FS_NO_MEMORY;
     uint32_t *keys=s.io.allocate(s.io.context,(size_t)maps*sizeof(*keys));
     uint8_t *owners=s.io.allocate(s.io.context,(size_t)owner_bytes);
+    uint8_t *cached=s.variant==5u?s.io.allocate(s.io.context,(size_t)owner_bytes):NULL;
     uint8_t *map=s.io.allocate(s.io.context,bs);
     int rc=IFS_FS_NO_MEMORY;
-    if(!keys || !owners || !map)goto done;
+    if(!keys || !owners || !map || (s.variant==5u && !cached))goto done;
+    if(cached)memset(cached,0,(size_t)owner_bytes);
     memset(owners,0,(size_t)owner_bytes);
     uint64_t free_bytes=0u;
     rc=scan_free_bytes(&free_bytes,keys,owners);
     if(rc!=IFS_FS_OK)goto done;
-    FfsIntegrity state={owners,IFS_FS_OK};
+    FfsIntegrity state={owners,cached,IFS_FS_OK};
     const IfsFfsDropInEntry root=ifs_ffs_native_read_ops()->root(&s.v);
     rc=integrity_directory(&state,&root,0u);
     if(rc!=IFS_FS_OK)goto done;
@@ -1567,6 +1814,7 @@ static int integrity_check(void *volume,uint32_t flags,uint64_t *errors)
     rc=IFS_FS_OK;
 done:
     if(map)s.io.release(s.io.context,map);
+    if(cached)s.io.release(s.io.context,cached);
     if(owners)s.io.release(s.io.context,owners);
     if(keys)s.io.release(s.io.context,keys);
     if(rc==IFS_FS_CORRUPT)*errors=1u;
@@ -1684,12 +1932,11 @@ static int planner_directory(FfsPlanner *p,const IfsFfsDropInEntry *dir,
 {
     if(depth>64u)return IFS_FS_UNSUPPORTED;
     IfsFfsDropInDirCursor cursor={0};
-    const IfsFfsDropInModule *native=ifs_ffs_native_read_ops();
     for(;;) {
-        IfsFfsDropInEntry child={0};uint8_t name[31];
+        IfsFfsDropInEntry child={0};uint8_t name[107];
         if(s.io.cancelled && s.io.cancelled(s.io.context))return IFS_FS_BUSY;
         last_read_error=IFS_FS_OK;
-        int rc=native->next(&s.v,dir,&cursor,&child,name);
+        int rc=ifs_ffs_enumerate(&s.v,dir,&cursor,&child,name,sizeof(name));
         if(rc==1)return IFS_FS_OK;
         if(rc)return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
         rc=child.type==IFS_FFS_DIRECTORY?planner_directory(p,&child,depth+1u):
@@ -2280,10 +2527,34 @@ static int default_format_profile(IfsFsFormatProfileV2 *p)
     };
     return IFS_FS_OK;
 }
-static const IfsFsFormatProfileOpsV2 format_profile_group={
-    .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsFormatProfileOpsV2),
-             IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
-    .get_default=default_format_profile
+static int format_choice(uint32_t index,IfsFsFormatChoiceV2 *out)
+{
+    static const char names[][80]={
+        "FFS DOS1 (Standard)",
+        "FFS DOS3 (International)",
+        "FFS DOS5 (Directory cache)",
+        "FFS DOS7 (Long names)"
+    };
+    static const uint32_t variants[]={1u,3u,5u,7u};
+    if(!out || out->structure_bytes<sizeof(*out))return IFS_FS_INVALID;
+    if(index>=sizeof(variants)/sizeof(variants[0]))return IFS_FS_END;
+    *out=(IfsFsFormatChoiceV2){.structure_bytes=sizeof(*out),
+                               .profile={.structure_bytes=sizeof(out->profile)}};
+    int rc=default_format_profile(&out->profile);
+    if(rc)return rc;
+    out->profile.format_variant=variants[index];
+    out->profile.probe_variant=variants[index];
+    out->alternate_probe_variant=variants[index];
+    memcpy(out->name,names[index],sizeof(out->name));
+    return IFS_FS_OK;
+}
+static const IfsFsFormatChoicesOpsV2 format_profile_group={
+    .base={
+        .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsFormatChoicesOpsV2),
+                 IFS_FS_GROUP_FORMAT_PROFILE,0u,IFS_FS_FORMAT_PROFILE_DEFAULT},
+        .get_default=default_format_profile
+    },
+    .get_choice=format_choice
 };
 #endif
 
@@ -2307,7 +2578,7 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t id,
         return NULL;
     if(id==IFS_FS_GROUP_CORE)return &core.header;
 #ifndef IFS_FFS_FIRMWARE_BUILD
-    if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.header;
+    if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.base.header;
 #endif
     if(id==IFS_FS_GROUP_VOLUME)return &volume_ops.header;
     if(id==IFS_FS_GROUP_DEFRAG)return &defrag_map_ops.header;

@@ -12,6 +12,9 @@ int ifs_ffs_classify_dostype(
     case IFS_FFS_DOS_INTL_FFS:
         *variant_flags = IFS_FFS_VARIANT_INTL;
         return 0;
+    case IFS_FFS_DOS_LN_FFS:
+        *variant_flags = IFS_FFS_VARIANT_INTL | IFS_FFS_VARIANT_LONGNAME;
+        return 0;
     case IFS_FFS_DOS_DC_FFS:
         *variant_flags =
             IFS_FFS_VARIANT_INTL | IFS_FFS_VARIANT_DIRCACHE;

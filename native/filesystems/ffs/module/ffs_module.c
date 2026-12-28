@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Independent read-only FFS DOS1/3/5 adapter: real FFS checksum, hash,
+/* Independent read-only FFS DOS1/3/5/7 adapter: real FFS checksum, hash,
  * extension pointers and raw (not OFS-headered) data blocks. */
 #include "ffs_module.h"
 #include "../core/ffs_core.h"
@@ -55,6 +55,29 @@ static int directory(const IfsFfsDropInVolume *v,
     return word(bytes, 1u) == dir->block &&
            word(bytes, words - 1u) == FFS_DIR ? 0 : -1;
 }
+static uint32_t name_base(const IfsFfsDropInVolume *v)
+{
+    return v->io.block_bytes-((v->variant_flags&IFS_FFS_VARIANT_LONGNAME)?184u:80u);
+}
+int ifs_ffs_name_valid(const IfsFfsDropInVolume *v,const uint8_t *name,uint32_t n)
+{
+    if(!name || !n || n>((v->variant_flags&IFS_FFS_VARIANT_LONGNAME)?106u:30u))
+        return 0;
+    for(uint32_t i=0u;i<n;++i)
+        if(ifs_ffs_validate_name(name+i,1u,1)!=IFS_FFS_NAME_OK ||
+           name[i]=='/' || name[i]=='\\')return 0;
+    return 1;
+}
+uint32_t ifs_ffs_name_hash(const IfsFfsDropInVolume *v,const uint8_t *name,uint32_t n)
+{
+    int intl=(v->variant_flags&IFS_FFS_VARIANT_INTL)!=0u;
+    if(!(v->variant_flags&IFS_FFS_VARIANT_LONGNAME))
+        return ifs_ffs_directory_hash(name,n,v->hash_size,intl);
+    uint32_t hash=n;
+    for(uint32_t i=0;i<n;++i)
+        hash=(hash*13u+ifs_ffs_fold_character(name[i],intl))&0x7ffu;
+    return hash%v->hash_size;
+}
 static int entry(const IfsFfsDropInVolume *v, uint32_t block,
                  uint32_t parent, uint8_t *bytes, IfsFfsDropInEntry *out)
 {
@@ -62,11 +85,21 @@ static int entry(const IfsFfsDropInVolume *v, uint32_t block,
     uint32_t type;
     if (!out || metadata(v, block, bytes, FFS_META) != 0 ||
         word(bytes, 1u) != block || word(bytes, words - 3u) != parent ||
-        bytes[v->io.block_bytes - 80u] == 0u ||
-        bytes[v->io.block_bytes - 80u] > 30u ||
-        ifs_ffs_validate_name(bytes + v->io.block_bytes - 79u,
-            bytes[v->io.block_bytes - 80u], 1) != IFS_FFS_NAME_OK)
+        !ifs_ffs_name_valid(v,bytes+name_base(v)+1u,bytes[name_base(v)]))
         return -1;
+    if(v->variant_flags&IFS_FFS_VARIANT_LONGNAME) {
+        uint32_t extra=word(bytes,words-18u);
+        if(extra) {
+            uint8_t comment[32768];
+            if(extra==block || metadata(v,extra,comment,64u) ||
+               word(comment,1u)!=extra || word(comment,2u)!=block || comment[24]>79u)
+                return -1;
+        } else {
+            const uint32_t n=bytes[name_base(v)];
+            uint32_t length=bytes[name_base(v)+1u+n];
+            if(length>79u || n+length+2u>112u)return -1;
+        }
+    }
     type = word(bytes, words - 1u);
     if (type != FFS_FILE && type != FFS_DIR)
         return -1; /* No symlinks, DCFS cache or special records. */
@@ -79,7 +112,7 @@ static int name_equals(const IfsFfsDropInVolume *v,
                        const uint8_t *bytes, const uint8_t *name,
                        uint32_t length)
 {
-    const uint32_t base = v->io.block_bytes - 80u;
+    const uint32_t base=name_base(v);
     const int intl = (v->variant_flags & IFS_FFS_VARIANT_INTL) != 0u;
     uint32_t i;
     if (bytes[base] != length) return 0;
@@ -116,7 +149,9 @@ static int mount_volume(IfsFfsDropInVolume *v, const IfsFfsDropInIo *io)
         if (block_valid(v, candidate) &&
             metadata(v, candidate, bytes, FFS_META) == 0 &&
             word(bytes, io->block_bytes / 4u - 1u) == FFS_ROOT &&
-            word(bytes, 3u) == v->hash_size)
+            word(bytes, 3u) == v->hash_size &&
+            (!(flags&IFS_FFS_VARIANT_LONGNAME) ||
+             word(bytes,io->block_bytes/4u-4u)==IFS_FFS_DOS_LN_FFS))
             return 0;
     }
     v->mounted = 0u;
@@ -153,26 +188,23 @@ static int module_lookup(const IfsFfsDropInVolume *v,
     uint8_t bytes[32768];
     uint32_t bucket, block, visited = 0u;
     if (!v || !v->mounted || !name || !out || length == 0u ||
-        length > 30u || ifs_ffs_validate_name(name, length, 1) != IFS_FFS_NAME_OK ||
+        !ifs_ffs_name_valid(v,name,length) ||
         directory(v, dir, bytes) != 0) return -1;
-    bucket = ifs_ffs_directory_hash(name, length, v->hash_size,
-                (v->variant_flags & IFS_FFS_VARIANT_INTL) != 0u);
+    bucket = ifs_ffs_name_hash(v,name,length);
     block = word(bytes, 6u + bucket);
     while (block) {
         if (++visited > v->blocks || visited > IFS_FFS_MAX_DIRECTORY_ENTRIES ||
             entry(v, block, dir->block, bytes, out) != 0 ||
-            ifs_ffs_directory_hash(bytes + v->io.block_bytes - 79u,
-                bytes[v->io.block_bytes - 80u], v->hash_size,
-                (v->variant_flags & IFS_FFS_VARIANT_INTL) != 0u) != bucket)
+            ifs_ffs_name_hash(v,bytes+name_base(v)+1u,bytes[name_base(v)]) != bucket)
             return -1;
         if (name_equals(v, bytes, name, length)) return 0;
         block = word(bytes, v->io.block_bytes / 4u - 4u);
     }
     return 1;
 }
-static int module_next(const IfsFfsDropInVolume *v,
+int ifs_ffs_enumerate(const IfsFfsDropInVolume *v,
                        const IfsFfsDropInEntry *dir, IfsFfsDropInDirCursor *cursor,
-                       IfsFfsDropInEntry *out, uint8_t name[31])
+                       IfsFfsDropInEntry *out, uint8_t *name, uint32_t capacity)
 {
     uint8_t bytes[32768], dir_bytes[32768];
     uint32_t block, size;
@@ -192,19 +224,24 @@ static int module_next(const IfsFfsDropInVolume *v,
         if (++cursor->visited > v->blocks ||
             cursor->visited > IFS_FFS_MAX_DIRECTORY_ENTRIES ||
             entry(v, block, dir->block, bytes, out) != 0 ||
-            ifs_ffs_directory_hash(bytes + v->io.block_bytes - 79u,
-                bytes[v->io.block_bytes - 80u], v->hash_size,
-                (v->variant_flags & IFS_FFS_VARIANT_INTL) != 0u) != cursor->bucket)
+            ifs_ffs_name_hash(v,bytes+name_base(v)+1u,bytes[name_base(v)]) != cursor->bucket)
             return -1;
-        size = bytes[v->io.block_bytes - 80u];
+        size = bytes[name_base(v)];
+        if(size>=capacity)return -1;
         for (uint32_t i = 0u; i < size; ++i)
-            name[i] = bytes[v->io.block_bytes - 79u + i];
+            name[i] = bytes[name_base(v)+1u+i];
         name[size] = 0u;
         cursor->next_block = word(bytes, v->io.block_bytes / 4u - 4u);
         if (!cursor->next_block) ++cursor->bucket;
         return 0;
     }
     return 1;
+}
+static int module_next(const IfsFfsDropInVolume *v,
+                       const IfsFfsDropInEntry *dir, IfsFfsDropInDirCursor *cursor,
+                       IfsFfsDropInEntry *out, uint8_t name[31])
+{
+    return ifs_ffs_enumerate(v,dir,cursor,out,name,31u);
 }
 /* A header and its T_LIST continuation blocks store data pointers in reverse
  * word order. The count and the file's byte length together bound the chain.
@@ -372,7 +409,7 @@ static const IfsFfsDropInModule module = {
     "ffs", "Amiga Fast File System",
     IFS_FFS_CAP_PROBE | IFS_FFS_CAP_LOOKUP | IFS_FFS_CAP_ENUMERATE |
     IFS_FFS_CAP_FILE_READ | IFS_FFS_CAP_DOS1 | IFS_FFS_CAP_DOS3 |
-    IFS_FFS_CAP_DOS5 | IFS_FFS_CAP_BLOCK_512_TO_32768,
+    IFS_FFS_CAP_DOS5 | IFS_FFS_CAP_DOS7 | IFS_FFS_CAP_BLOCK_512_TO_32768,
     mount_volume, module_root, module_lookup, module_next, module_read
 };
 const IfsFfsDropInModule *ifs_ffs_native_read_ops(void)

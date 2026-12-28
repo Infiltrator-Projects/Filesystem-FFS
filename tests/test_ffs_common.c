@@ -2,6 +2,7 @@
  * One strict Common filesystem V2 contract over the native FFS engine.
  */
 #include <infiltratr/filesystem_module_v2.h>
+#include <infiltratr/filesystem_format_choices_v2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +83,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     },ro=h;
     ro.capabilities=IFS_FS_HOST_READ_ONLY;ro.write_at=NULL;ro.flush=NULL;
     CHECK(vol->format(&ro,dos,"TEST",0u)==IFS_FS_ACCESS);
-    CHECK(vol->format(&h,5u,"TEST",0u)==IFS_FS_UNSUPPORTED);
+    CHECK(vol->format(&h,6u,"TEST",0u)==IFS_FS_UNSUPPORTED);
     CHECK(vol->format(&h,dos,"Bad:name",0u)==IFS_FS_INVALID);
     CHECK(!media.writes && !media.flushes);
     CHECK(vol->format(&h,dos,"TEST",0u)==IFS_FS_OK && media.flushes>=3u);
@@ -123,7 +124,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     uint32_t variant=0u;
     IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
     void *session=NULL;
-    char name[64];
+    char name[213];
     IfsFsEntryV2 entry={.structure_bytes=sizeof(entry),.name=name,
                         .name_capacity=sizeof(name)};
     CHECK(core->probe(&ro,&variant)==IFS_FS_OK && variant==dos);
@@ -140,7 +141,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(vol->label(session,small,sizeof(small),&label_bytes)==IFS_FS_NO_SPACE &&
           !label_bytes && small[0]=='X' && small[1]=='X');
     const uint32_t extension_count=total_maps>25u?(total_maps-25u+126u)/127u:0u;
-    const uint64_t expected=(uint64_t)(blocks-3u-total_maps-extension_count)*512u;
+    const uint64_t expected=(uint64_t)(blocks-3u-total_maps-extension_count-(dos==5u))*512u;
     CHECK(info.free_bytes==expected);
     info.free_bytes=0u;
     CHECK(vol->query(session,&info)==IFS_FS_OK && info.free_bytes==expected);
@@ -192,13 +193,82 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     /* International mode folds accented Latin-1 letters in both the
      * bucket hash and the comparison, including after rename and reopen. */
     CHECK(core->create(session,"/\xc3\xa9.bin",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
-    CHECK(core->stat(session,"/\xc3\x89.BIN",&entry)==(dos==3u?IFS_FS_OK:IFS_FS_NOT_FOUND));
-    if(dos==3u)CHECK(core->create(session,"/\xc3\x89.BIN",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
+    CHECK(core->stat(session,"/\xc3\x89.BIN",&entry)==(dos!=1u?IFS_FS_OK:IFS_FS_NOT_FOUND));
+    if(dos!=1u)CHECK(core->create(session,"/\xc3\x89.BIN",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
     CHECK(core->rename(session,"/\xc3\xa9.bin","/\xc3\xa4.bin")==IFS_FS_OK);
     CHECK(core->unmount(session)==IFS_FS_OK);
     CHECK(core->mount(&h,&session,&info)==IFS_FS_OK && info.variant==dos);
-    CHECK(core->stat(session,"/\xc3\x84.BIN",&entry)==(dos==3u?IFS_FS_OK:IFS_FS_NOT_FOUND));
-    CHECK(core->remove(session,dos==3u?"/\xc3\x84.BIN":"/\xc3\xa4.bin")==IFS_FS_OK);
+    CHECK(core->stat(session,"/\xc3\x84.BIN",&entry)==(dos!=1u?IFS_FS_OK:IFS_FS_NOT_FOUND));
+    CHECK(core->remove(session,dos!=1u?"/\xc3\x84.BIN":"/\xc3\xa4.bin")==IFS_FS_OK);
+    if(dos==5u) {
+        /* Force a multi-page cache. Inspect the actual DCFS records,
+         * then corrupt just one cached file size and repair its checksum. */
+        const uint32_t key=word(r,126u);
+        CHECK(key>=2u && key<blocks);
+        uint8_t *cache=media.bytes+(uint64_t)key*512u;
+        CHECK(word(cache,0u)==33u && word(cache,1u)==key &&
+              word(cache,2u)==root && !word(cache,3u) && !word(cache,4u));
+        char file[32];
+        for(unsigned i=0;i<24u;++i) {
+            snprintf(file,sizeof(file),"/Entry%02u",i);
+            CHECK(core->create(session,file,IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        }
+        uint64_t faults=0;
+        CHECK(word(cache,3u) && word(cache,4u) && word(cache,4u)<blocks);
+        CHECK(vol->check(session,0u,&faults)==IFS_FS_OK && !faults);
+        CHECK(word(cache,7u)==0u && cache[46]==(uint8_t)-3 && cache[47]==7u);
+        uint32_t old=word(cache,5u);
+        cache[31]=1u;
+        for(unsigned j=0;j<4u;++j)cache[20u+j]=(uint8_t)((old-1u)>>(24u-8u*j));
+        CHECK(vol->check(session,0u,&faults)==IFS_FS_CORRUPT && faults);
+        cache[31]=0u;
+        for(unsigned j=0;j<4u;++j)cache[20u+j]=(uint8_t)(old>>(24u-8u*j));
+        for(unsigned i=0;i<24u;++i) {
+            snprintf(file,sizeof(file),"/Entry%02u",i);
+            CHECK(core->remove(session,file)==IFS_FS_OK);
+        }
+        CHECK(!word(cache,3u) && !word(cache,4u));
+        CHECK(vol->query(session,&info)==IFS_FS_OK && info.free_bytes==expected);
+    }
+    if(dos==7u) {
+        const uint32_t used=total_maps+extension_count+1u;
+        CHECK(word(r,124u)==UINT32_C(0x444f5307) && word(r,117u)==used);
+        char path[109];
+        path[0]='/';memset(path+1,'m',107);path[108]=0;
+        CHECK(core->create(session,path,IFS_FS_ENTRY_FILE)==IFS_FS_UNSUPPORTED);
+        path[107]=0;
+        CHECK(core->create(session,"/Short",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+        uint32_t key=0;
+        for(uint32_t i=6u;i<78u;++i)if(word(r,i))key=word(r,i);
+        CHECK(key>=2u && key<blocks);
+        uint8_t *header=media.bytes+(uint64_t)key*512u;
+        CHECK(header[328]==5u && !memcmp(header+329,"Short",5u));
+        /* Inject a valid inline comment so rename has to promote it to
+         * an independently owned type-64 metadata block and back. */
+        header[334]=8u;memcpy(header+335,"FileNote",8u);
+        uint32_t sum=0u;
+        for(unsigned j=0;j<128u;++j)if(j!=5u)sum+=word(header,j);
+        for(unsigned j=0;j<4u;++j)header[20u+j]=(uint8_t)((0u-sum)>>(24u-8u*j));
+        CHECK(core->rename(session,"/Short",path)==IFS_FS_OK);
+        CHECK(word(r,117u)==used+2u && header[328]==106u);
+        uint32_t comment=word(header,110);
+        CHECK(comment>=2u && comment<blocks &&
+              word(media.bytes+(uint64_t)comment*512u,0u)==64u);
+        CHECK(core->write(session,path,0u,"Long",4u)==IFS_FS_OK);
+        CHECK(word(r,117u)==used+3u);
+        CHECK(core->unmount(session)==IFS_FS_OK);
+        CHECK(core->mount(&h,&session,&info)==IFS_FS_OK);
+        CHECK(core->directory_entry(session,"/",0u,&entry)==IFS_FS_OK);
+        CHECK(entry.name_bytes==106u && !strcmp(name,path+1));
+        char payload[4];
+        CHECK(core->read(session,path,0u,payload,4u)==IFS_FS_OK && !memcmp(payload,"Long",4u));
+        uint64_t faults=0;
+        CHECK(vol->check(session,0u,&faults)==IFS_FS_OK && !faults);
+        CHECK(core->rename(session,path,"/Short")==IFS_FS_OK);
+        CHECK(!word(header,110u) && header[334]==8u && !memcmp(header+335,"FileNote",8u));
+        CHECK(core->remove(session,"/Short")==IFS_FS_OK);
+        CHECK(word(r,117u)==used && vol->query(session,&info)==IFS_FS_OK && info.free_bytes==expected);
+    }
     CHECK(core->create(session,"/A.BIN",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(session,"/B.BIN",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(session,"/a.bin",IFS_FS_ENTRY_FILE)==IFS_FS_EXISTS);
@@ -462,6 +532,18 @@ int main(void)
     const IfsFsVolumeOpsV2 *volume;
     const IfsFsDefragOpsV2 *defrag;
     if(!ifs_fs_api_v2_valid(api,"ffs"))return 1;
+    const IfsFsFormatChoicesOpsV2 *choices=ifs_fs_format_choices_v2(api);
+    if(!choices)return 1;
+    const uint32_t variants[]={1u,3u,5u,7u};
+    IfsFsFormatChoiceV2 choice={.structure_bytes=sizeof choice};
+    for(uint32_t i=0;i<4u;++i) {
+        if(choices->get_choice(i,&choice)!=IFS_FS_OK ||
+           !ifs_fs_format_choice_v2_valid(&choice) ||
+           choice.profile.format_variant!=variants[i] ||
+           choice.profile.probe_variant!=variants[i] ||
+           choice.alternate_probe_variant!=variants[i])return 1;
+    }
+    if(choices->get_choice(4u,&choice)!=IFS_FS_END)return 1;
     core=(const IfsFsCoreOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     volume=(const IfsFsVolumeOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     defrag=(const IfsFsDefragOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
@@ -488,7 +570,7 @@ int main(void)
     if(!format || !format->get_default || format->get_default(&p) ||
        !ifs_fs_format_profile_v2_valid(&p) || p.format_variant!=1u ||
        p.probe_variant!=1u || p.exact_block_bytes!=512u)return 1;
-    for(unsigned dos=1u;dos<=3u;dos+=2u){
+    for(unsigned dos=1u;dos<=7u;dos+=2u){
         if(format_test(core,volume,8192u,512u,dos) ||
            format_test(core,volume,131072u,512u,dos) ||
            format_test(core,volume,131072u,4096u,dos))return 1;
