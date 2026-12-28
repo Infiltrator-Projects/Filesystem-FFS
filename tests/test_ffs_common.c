@@ -457,7 +457,7 @@ int main(void)
     defrag=(const IfsFsDefragOpsV2 *)ifs_fs_group_v2(api,IFS_FS_GROUP_DEFRAG);
     if(!core || !core->probe || !core->mount || !core->unmount ||
        !core->stat || !core->directory_entry || !core->read || !core->write ||
-       !core->create || core->remove || core->truncate ||
+       !core->create || !core->remove || !core->rename || !core->truncate ||
        !volume || !volume->query || !volume->sync ||
        !volume->format || !volume->check || volume->repair ||
        !defrag || defrag->header.capabilities!=IFS_FS_DEFRAG_ALL ||

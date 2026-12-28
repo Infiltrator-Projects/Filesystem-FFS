@@ -679,7 +679,11 @@ static int guarded_read_file(void *volume,const char *path,uint64_t offset,
  * All metadata and allocation choices remain inside FFS.so. */
 enum { GROW_BS=512, GROW_WORDS=128, GROW_BITS=4064, GROW_PATCHES=160 };
 typedef struct {uint32_t number;uint8_t *old,*now;int dirty;} FfsPatch;
-typedef struct {FfsPatch p[GROW_PATCHES];unsigned count;uint32_t hint;} FfsTxn;
+typedef struct {
+    FfsPatch local[GROW_PATCHES],*p;
+    unsigned count,capacity;
+    uint32_t hint;
+} FfsTxn;
 static void grow_word(uint8_t *p,uint32_t i,uint32_t n)
 {
     p+=4u*i;p[0]=(uint8_t)(n>>24);p[1]=(uint8_t)(n>>16);
@@ -751,9 +755,10 @@ static void grow_release(FfsTxn *t)
 static int grow_patch(FfsTxn *t,uint32_t n,FfsPatch **out)
 {
     if(n<2u || n>=s.v.blocks)return IFS_FS_CORRUPT;
+    if(!t->p){t->p=t->local;t->capacity=GROW_PATCHES;}
     for(unsigned i=0;i<t->count;++i)
         if(t->p[i].number==n){*out=&t->p[i];return IFS_FS_OK;}
-    if(t->count>=GROW_PATCHES)return IFS_FS_NO_MEMORY;
+    if(t->count>=t->capacity)return IFS_FS_NO_MEMORY;
     uint8_t *raw=s.io.allocate(s.io.context,1024u);
     if(!raw)return IFS_FS_NO_MEMORY;
     int rc=bitmap_read(n,raw);
@@ -992,6 +997,175 @@ static int write_file(void *volume,const char *path,uint64_t offset,
         (uint32_t)offset,data,len);
     return r==0?IFS_FS_OK:IFS_FS_IO_ERROR;
 }
+
+static int integrity_check(void *volume,uint32_t flags,uint64_t *errors);
+static int release_block(FfsTxn *t,uint32_t block)
+{
+    FfsPatch *map;uint32_t word,mask;
+    int rc=grow_map(t,block,&map,&word,&mask);if(rc)return rc;
+    uint32_t value=bitmap_word(map->now,word);
+    if(value&mask)return IFS_FS_CORRUPT;
+    grow_word(map->now,word,value|mask);grow_checksum(map->now,0);map->dirty=1;
+    if(block<t->hint)t->hint=block;
+    return IFS_FS_OK;
+}
+/* Check each native extension as it is visited. Only retained list blocks
+ * need an after-image. Retired lists are released with their data blocks. */
+static int shrink_chain(FfsTxn *t,FfsPatch *header,uint32_t size,int removing)
+{
+    uint32_t used=(uint32_t)((bitmap_word(header->now,81)+511ull)/512u);
+    uint32_t keep=(uint32_t)((size+511ull)/512u),id=header->number;
+    for(unsigned page=0;;page++){
+        uint8_t raw[512];int rc=bitmap_read(id,raw);if(rc)return rc;
+        uint32_t count=used>72u?72u:used,left=keep>72u?72u:keep;
+        if(!bitmap_checksum(raw,128u)||bitmap_word(raw,0)!=(page?16u:2u)||
+           bitmap_word(raw,1)!=id||bitmap_word(raw,2)!=count||left>count||
+           bitmap_word(raw,127)!=(uint32_t)-3||(page&&bitmap_word(raw,125)!=header->number))
+            return IFS_FS_CORRUPT;
+        uint32_t next=bitmap_word(raw,126);
+        if((used>count)!=!!next)return IFS_FS_CORRUPT;
+        for(uint32_t i=left;i<count;i++){
+            rc=release_block(t,bitmap_word(raw,77u-i));if(rc)return rc;
+        }
+        if(removing||(page&&!left)){
+            rc=release_block(t,id);if(rc)return rc;
+        }else if(keep<=72u){
+            FfsPatch *last;rc=grow_patch(t,id,&last);if(rc)return rc;
+            for(uint32_t i=left;i<count;i++)grow_word(last->now,77u-i,0);
+            grow_word(last->now,2,left);grow_word(last->now,126,0);
+            grow_checksum(last->now,5);last->dirty=1;
+        }
+        used-=count;keep-=left;
+        if(!next)break;
+        id=next;
+    }
+    if(!removing){
+        if(!size)grow_word(header->now,4,0);
+        grow_word(header->now,81,size);grow_checksum(header->now,5);header->dirty=1;
+    }
+    return IFS_FS_OK;
+}
+/* Remove the old hash-chain link without modifying unrelated entries. */
+static int unlink_header(FfsTxn *t,FfsPatch *header)
+{
+    uint32_t parent=bitmap_word(header->now,125),n=header->now[432];
+    if(!n||n>30u)return IFS_FS_CORRUPT;
+    uint32_t field=6u+ifs_ffs_directory_hash(header->now+433,n,72u,0);
+    uint32_t prior=parent;
+    for(unsigned i=0;i<=IFS_FFS_MAX_DIRECTORY_ENTRIES;i++){
+        uint8_t raw[512];int rc=bitmap_read(prior,raw);if(rc)return rc;
+        if(!bitmap_checksum(raw,128u)||bitmap_word(raw,0)!=2u)return IFS_FS_CORRUPT;
+        uint32_t next=bitmap_word(raw,field);
+        if(next==header->number){
+            FfsPatch *p;rc=grow_patch(t,prior,&p);if(rc)return rc;
+            grow_word(p->now,field,bitmap_word(header->now,124));grow_checksum(p->now,5);
+            p->dirty=1;return IFS_FS_OK;
+        }
+        if(next<2u||next>=s.v.blocks)return IFS_FS_CORRUPT;
+        prior=next;field=124;
+    }
+    return IFS_FS_CORRUPT;
+}
+static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
+{
+    int rc;
+    if(!path || path[0]!='/' || !path[1] || strstr(path,"//"))return IFS_FS_INVALID;
+    const char *slash=strrchr(path,'/');
+    const char *leaf=slash+1;
+    const size_t bytes=strlen(leaf);
+    if(!bytes || bytes>60u || !strcmp(leaf,".") || !strcmp(leaf,".."))
+        return IFS_FS_INVALID;
+    uint8_t name[31];uint32_t n;
+    rc=utf8_to_latin1(leaf,(uint32_t)bytes,name,&n);
+    if(rc!=IFS_FS_OK)return rc;
+    if(ifs_ffs_validate_name(name,n,1)!=IFS_FFS_NAME_OK)return IFS_FS_INVALID;
+    const IfsFfsDropInModule *native=ifs_ffs_native_read_ops();
+    IfsFfsDropInEntry parent=native->root(&s.v),found={0};
+    last_read_error=IFS_FS_OK;
+    /* Resolve the actual native parent, never interpret a slash-containing
+     * leaf as a root filename. Missing/non-directory parents cannot allocate. */
+    if(slash!=path) {
+        const size_t length=(size_t)(slash-path);
+        if(length>=4096u)return IFS_FS_INVALID;
+        char *prefix=s.io.allocate(s.io.context,length+1u);
+        if(!prefix)return IFS_FS_NO_MEMORY;
+        memcpy(prefix,path,length);prefix[length]=0;
+        const char *base;uint32_t len;
+        rc=path_entry(prefix,&parent,&base,&len);
+        s.io.release(s.io.context,prefix);
+        if(rc!=IFS_FS_OK)return rc;
+        if(parent.type!=IFS_FFS_DIRECTORY)return IFS_FS_INVALID;
+    }
+    rc=native->lookup(&s.v,&parent,name,n,&found);
+    if(!rc&&found.block!=header->number)return IFS_FS_EXISTS;
+    if(rc&&rc!=1)return last_read_error?last_read_error:IFS_FS_CORRUPT;
+    if((rc=unlink_header(t,header)))return rc;
+    FfsPatch *dir;rc=grow_patch(t,parent.block,&dir);if(rc)return rc;
+    uint32_t slot=6u+ifs_ffs_directory_hash(name,n,72u,0);
+    grow_word(header->now,124,bitmap_word(dir->now,slot));
+    grow_word(header->now,125,parent.block);
+    header->now[432]=(uint8_t)n;memset(header->now+433,0,30u);memcpy(header->now+433,name,n);
+    grow_checksum(header->now,5);header->dirty=1;
+    grow_word(dir->now,slot,header->number);grow_checksum(dir->now,5);dir->dirty=1;
+    return IFS_FS_OK;
+}
+
+static int stage_regular(const IfsFfsDropInEntry *e,const char *to,uint32_t size,unsigned op)
+{
+    FfsTxn t={.hint=s.growth_hint};
+    /* One entry per bitmap plus header, retained list and hash edits. */
+    t.capacity=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS+8u;
+    t.p=s.io.allocate(s.io.context,(size_t)t.capacity*sizeof(*t.p));
+    if(!t.p)return IFS_FS_NO_MEMORY;
+    FfsPatch *file;
+    int rc=grow_patch(&t,e->block,&file);
+    if(!rc&&op==IFS_FS_CORE_RENAME)rc=rename_header(&t,file,to);
+    if(!rc&&op==IFS_FS_CORE_REMOVE)rc=unlink_header(&t,file);
+    if(!rc&&op!=IFS_FS_CORE_RENAME)rc=shrink_chain(&t,file,size,op==IFS_FS_CORE_REMOVE);
+    if(!rc)rc=grow_commit(&t);
+    grow_release(&t);s.io.release(s.io.context,t.p);
+    return rc;
+}
+static int ffs_edit(void *volume,const char *path,const char *to,uint64_t size,unsigned op)
+{
+    if(s.plan)return IFS_FS_BUSY;
+    int rc=grow_profile(volume);if(rc)return rc;
+    IfsFfsDropInEntry e={0};const char *name;uint32_t n;
+    rc=path_entry(path,&e,&name,&n);if(rc)return rc;
+    if(e.type!=IFS_FFS_FILE)return IFS_FS_UNSUPPORTED;
+    if(size>UINT32_MAX||size>s.io.volume_bytes)return IFS_FS_NO_SPACE;
+    uint64_t errors=0;rc=integrity_check(volume,0,&errors);
+    if(rc||errors)return rc?rc:IFS_FS_CORRUPT;
+    if(op==IFS_FS_CORE_TRUNCATE&&size>=e.size){
+        if(size==e.size)return IFS_FS_OK;
+        uint8_t *zeros=s.io.allocate(s.io.context,65536u);if(!zeros)return IFS_FS_NO_MEMORY;
+        memset(zeros,0,65536u);uint32_t original=e.size;
+        while(e.size<size){
+            uint32_t step=size-e.size>65536u?65536u:(uint32_t)size-e.size;
+            rc=grow_append(volume,&e,e.size,zeros,step);if(rc)break;
+            e.size+=step;
+        }
+        s.io.release(s.io.context,zeros);
+        if(rc&&e.size!=original&&stage_regular(&e,NULL,original,IFS_FS_CORE_TRUNCATE)){
+            s.write_fault=1;return IFS_FS_IO_ERROR;
+        }
+        return rc;
+    }
+    return stage_regular(&e,to,(uint32_t)size,op);
+}
+static int edit_file(void *h,const char *p,const char *to,uint64_t n,unsigned op)
+{
+    if(!v2_enter_operation())return IFS_FS_BUSY;
+    return v2_leave_operation(ffs_edit(h,p,to,n,op));
+}
+
+static int remove_regular(void *h,const char *p)
+{return edit_file(h,p,NULL,0,IFS_FS_CORE_REMOVE);}
+static int rename_regular(void *h,const char *p,const char *to)
+{return edit_file(h,p,to,0,IFS_FS_CORE_RENAME);}
+static int truncate_regular(void *h,const char *p,uint64_t bytes)
+{return edit_file(h,p,NULL,bytes,IFS_FS_CORE_TRUNCATE);}
+
 static int guarded_write_file(void *volume,const char *path,uint64_t offset,
                       const void *data,uint32_t len)
 {
@@ -1118,12 +1292,14 @@ static const IfsFsCoreOpsV2 core={
              #if defined(IFS_FFS_FIRMWARE_BUILD)
              IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
 #else
-             IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE},
+             IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE|
+             IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE},
 #endif
     .probe=guarded_probe,.mount=guarded_mount,.unmount=guarded_unmount,
     .stat=guarded_stat_path,.directory_entry=guarded_nth,.read=guarded_read_file
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-    ,.write=guarded_write_file,.create=guarded_grow_create
+    ,.write=guarded_write_file,.create=guarded_grow_create,
+      .remove=remove_regular,.rename=rename_regular,.truncate=truncate_regular
 #endif
 };
 #if !defined(IFS_FFS_FIRMWARE_BUILD)

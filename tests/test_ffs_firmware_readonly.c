@@ -25,7 +25,7 @@ int main(void)
         ifs_fs_group_v2(api,IFS_FS_GROUP_CORE);
     CHECK(core && core->mount && core->probe &&
           core->read && core->stat && core->directory_entry &&
-          core->write && core->create && !core->remove);
+          core->write && core->create && core->remove && core->rename && core->truncate);
     const IfsFsVolumeOpsV2 *vol=(const void*)ifs_fs_group_v2(api,IFS_FS_GROUP_VOLUME);
     CHECK(vol && vol->format);
     Media media={0};

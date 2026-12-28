@@ -78,6 +78,22 @@ jobs:
             bash tests/extension-media.sh "$RUNNER_TEMP/$profile/System/Filesystems/FFS.so" \
                 "$oracle" "$RUNNER_TEMP/ffs-files" media-test/ffs-extension-media
           done
+      - uses: actions/checkout@v4
+        with:
+          repository: Infiltrator-Projects/Libraries
+          ref: d86d4861c71677421f9e2ce2eb9899d02f3164ed
+          path: lifecycle-headers
+          persist-credentials: false
+      - name: Exercise persistent regular-file operations on both packaged modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -O2 -std=c11 -Wall -Wextra -Werror -Ilifecycle-headers/include tests/test_lifecycle.c -ldl -o "$RUNNER_TEMP/file-lifecycle"
+          for profile in portable installed; do
+            for sector in 512 4096; do
+              "$RUNNER_TEMP/file-lifecycle" "$RUNNER_TEMP/$profile/System/Filesystems/FFS.so" ffs "$sector"
+            done
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: native-filesystem-release
