@@ -15,6 +15,8 @@
 
 > **Provider format boundary.** FFS owns DOS1 (standard), DOS3 (international), DOS5 (directory cache) and DOS7 (long names) as native format modes of one provider, not four independent providers. Current probe accepts DOS1/3/5; the current formatter is DOS1-only, and write support remains profile-dependent. DOS7 recognition, formatting and native operations are outstanding.
 
+Selector 1 uses standard FFS naming. Selector 3 uses international FFS naming. The same Latin-1 folding rule applies to directory hashing, lookup, insertion, removal and rename. Both support the classic 512-byte layout on 512-byte and 4096-byte host sectors. DOS5 directory-cache writes and DOS7 long names require separate handling.
+
 ## 1. Purpose and format scope
 
 Amiga Fast File System (DOS1, DOS3, DOS5 and DOS7), distinct from OFS. Current support is restricted as described below. This repository owns the format-specific implementation of `FFS.so` for InfiltratorOS.
@@ -25,7 +27,7 @@ FFS stores raw payload blocks without the OFS 24-byte data header. The root, has
 
 ## 3. Common V2 implementation and capabilities
 
-Common V2 declares probe, mount, stat, enumeration, read, write, create and DOS1 format. Native file header creation, bitmap allocation and interleaved extension-chain growth are implemented. Hosted DOS1 relocation supports planning, execution, verification and replay. It recognises the 880/881 root and bitmap arrangement on supported double-density floppy images. On native 4 KiB media, replay groups all 512-byte metadata blocks by host sector, preserves neighbouring bytes and reads each updated sector back before clearing the locator. Mismatched 512-byte logical and 4 KiB physical sectors remain outside the relocation profile. Power-loss tests exercise complete sector writes at five flush boundaries for both policies. They do not model torn sectors. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
+Common V2 declares probe, mount, stat, enumeration, read, write, create and DOS1/DOS3 format. Native file header creation, bitmap allocation and interleaved extension-chain growth are implemented. Hosted DOS1 and DOS3 relocation supports planning, execution, verification and replay. It recognises the 880/881 root and bitmap arrangement on supported double-density floppy images. On native 4 KiB media, replay groups all 512-byte metadata blocks by host sector, preserves neighbouring bytes and reads each updated sector back before clearing the locator. Mismatched 512-byte logical and 4 KiB physical sectors remain outside the relocation profile. Power-loss tests exercise complete sector writes at five flush boundaries for both policies. They do not model torn sectors. The canonical entry point is `infiltrator_filesystem_api_v2`. Consumers must negotiate the actual profile and operation masks and use bounded, partition-relative host I/O. A source-level callback does not by itself establish that every format variant or host profile is qualified.
 
 ## 4. Integrity, mutation, allocation and recovery
 

@@ -406,19 +406,19 @@ static int relocation_geometry(const IfsFsHostRuntimeV2 *h)
 static int relocation_marker(uint8_t marker[512],int *pending)
 {
     *pending=0;
-    if(s.variant!=1u || s.v.io.block_bytes!=512u)
+    if((s.variant!=1u && s.variant!=3u) || s.v.io.block_bytes!=512u)
         return IFS_FS_UNSUPPORTED;
     uint8_t boot[512];
     int rc=ifs_fs_host_read_bytes_v2(&s.io,0u,boot,sizeof(boot));
     if(rc!=IFS_FS_OK)return rc;
-    if(bitmap_word(boot,0u)!=UINT32_C(0x444f5301) || bitmap_word(boot,2u)!=s.v.root_block)
+    if(bitmap_word(boot,0u)!=(UINT32_C(0x444f5300)|s.variant) || bitmap_word(boot,2u)!=s.v.root_block)
         return IFS_FS_UNSUPPORTED;
     uint32_t sum=0u;
     for(unsigned i=0u;i<128u;++i) {
         uint32_t next=sum+bitmap_word(boot,i);
         sum=next+(next<sum?1u:0u);
     }
-    /* An unbootable DOS1 double-density ADF may have an unset boot
+    /* An unbootable DOS1/DOS3 double-density ADF may have an unset boot
      * checksum. Accept that convention only on the verified 880/881
      * layout, with an entirely empty code area. Sector 1 must still be
      * zero or a validated pending locator. */
@@ -466,7 +466,7 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
     s.variant=variant;s.mounted=1;
     s.growth_ready=0;s.write_fault=0;s.recovery_pending=0;s.growth_first=0;s.growth_hint=0;
     s.floppy_map=0u;
-    if(variant==1u && s.v.blocks==1760u && s.v.root_block==880u &&
+    if((variant==1u || variant==3u) && s.v.blocks==1760u && s.v.root_block==880u &&
        s.v.io.block_bytes==512u && s.v.hash_size==72u) {
         uint8_t root[512];
         if(bitmap_read(880u,root)==IFS_FS_OK && bitmap_checksum(root,128u) &&
@@ -672,7 +672,7 @@ static int guarded_read_file(void *volume,const char *path,uint64_t offset,
 }
 
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-/* Native DOS1 creation/growth on the formatter's 512-byte layout.
+/* Native DOS1/DOS3 creation/growth on the formatter's 512-byte layout.
  * Stage full blocks, including bitmap and checksummed header changes,
  * so ordinary write/flush errors can restore attempted blocks. This is
  * not a power-loss journal; failed rollback disables further mutation.
@@ -712,7 +712,7 @@ static int grow_profile(void *volume)
        !(s.io.capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(s.io.capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.write_fault)return IFS_FS_IO_ERROR;
-    if(s.variant!=1u || s.v.io.block_bytes!=GROW_BS ||
+    if((s.variant!=1u && s.variant!=3u) || s.v.io.block_bytes!=GROW_BS ||
        (s.io.logical_sector_bytes!=GROW_BS && s.io.logical_sector_bytes!=4096u) ||
        s.v.blocks>4194304u ||
        s.v.hash_size!=72u)return IFS_FS_UNSUPPORTED;
@@ -885,7 +885,7 @@ static int grow_create(void *volume,const char *path,uint32_t type)
         rc=IFS_FS_CORRUPT;goto done;
     }
     rc=grow_alloc(&t,&file);if(rc!=IFS_FS_OK)goto done;
-    const uint32_t bucket=ifs_ffs_directory_hash(name,n,72u,0);
+    const uint32_t bucket=ifs_ffs_directory_hash(name,n,72u,s.variant==3u);
     grow_word(file->now,0,2u);grow_word(file->now,1,file->number);
     grow_word(file->now,124,bitmap_word(dir->now,6u+bucket));
     grow_word(file->now,125,parent.block);
@@ -1050,7 +1050,7 @@ static int unlink_header(FfsTxn *t,FfsPatch *header)
 {
     uint32_t parent=bitmap_word(header->now,125),n=header->now[432];
     if(!n||n>30u)return IFS_FS_CORRUPT;
-    uint32_t field=6u+ifs_ffs_directory_hash(header->now+433,n,72u,0);
+    uint32_t field=6u+ifs_ffs_directory_hash(header->now+433,n,72u,s.variant==3u);
     uint32_t prior=parent;
     for(unsigned i=0;i<=IFS_FFS_MAX_DIRECTORY_ENTRIES;i++){
         uint8_t raw[512];int rc=bitmap_read(prior,raw);if(rc)return rc;
@@ -1101,7 +1101,7 @@ static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
     if(rc&&rc!=1)return last_read_error?last_read_error:IFS_FS_CORRUPT;
     if((rc=unlink_header(t,header)))return rc;
     FfsPatch *dir;rc=grow_patch(t,parent.block,&dir);if(rc)return rc;
-    uint32_t slot=6u+ifs_ffs_directory_hash(name,n,72u,0);
+    uint32_t slot=6u+ifs_ffs_directory_hash(name,n,72u,s.variant==3u);
     grow_word(header->now,124,bitmap_word(dir->now,slot));
     grow_word(header->now,125,parent.block);
     header->now[432]=(uint8_t)n;memset(header->now+433,0,30u);memcpy(header->now+433,name,n);
@@ -1303,7 +1303,7 @@ static const IfsFsCoreOpsV2 core={
 #endif
 };
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-/* DOS1 empty-volume formatter. The FFS provider owns all disk structures;
+/* DOS1/DOS3 empty-volume formatter. The FFS provider owns all disk structures;
  * callers supply only a verified, exclusive Common V2 host. The bitmap
  * geometry is the same as the repository's original FFS fixture codec.
  * Publish the boot identity last, after root and allocation metadata. */
@@ -1333,7 +1333,7 @@ static uint32_t format_metadata_block(uint32_t ordinal,uint32_t root)
     const uint32_t block=ordinal+2u;
     return block>=root?block+1u:block;
 }
-static int format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
+static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
                        const char *label,uint32_t flags)
 {
     if(!host_ok(h))return IFS_FS_INVALID;
@@ -1341,11 +1341,11 @@ static int format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_EXCLUSIVE) ||
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.mounted)return IFS_FS_BUSY;
-    if((variant!=0u && variant!=1u) || flags ||
+    if((variant!=0u && variant!=1u && variant!=3u) || flags ||
        (h->logical_sector_bytes!=FORMAT_BLOCK && h->logical_sector_bytes!=4096u) ||
        h->volume_bytes%FORMAT_BLOCK)return IFS_FS_UNSUPPORTED;
     const uint64_t count=h->volume_bytes/FORMAT_BLOCK;
-    /* The DOS1 block is 512 bytes even on a 4096-byte host sector.
+    /* The classic FFS block is 512 bytes even on a 4096-byte host sector.
      * The exclusive writer serialises partial sector updates through
      * Common V2. Relocation still requires a separate 512-byte marker. */
     if(count<1024u || count>4194304u)return IFS_FS_UNSUPPORTED;
@@ -1419,7 +1419,7 @@ static int format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(rc!=IFS_FS_OK)return rc;
     if(h->flush(h->context)!=0)return IFS_FS_IO_ERROR;
 
-    memcpy(boot,"DOS",3u);boot[3]=1u;
+    memcpy(boot,"DOS",3u);boot[3]=variant==3u?3u:1u;
     format_word(boot,2u,root);
     /* Amiga boot blocks use end-around-carry addition, unlike the
      * ordinary metadata block checksum. */
@@ -1443,13 +1443,13 @@ static int format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     }
     uint32_t observed=0u;
     rc=probe(h,&observed);
-    return rc!=IFS_FS_OK?rc:observed==1u?IFS_FS_OK:IFS_FS_CORRUPT;
+    return rc!=IFS_FS_OK?rc:observed==boot[3]?IFS_FS_OK:IFS_FS_CORRUPT;
 }
-static int guarded_format_dos1(const IfsFsHostRuntimeV2 *h,uint32_t variant,
+static int guarded_format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
                        const char *label,uint32_t flags)
 {
     if (!v2_enter_operation()) return IFS_FS_BUSY;
-    return v2_leave_operation(format_dos1(h,variant,label,flags));
+    return v2_leave_operation(format_classic(h,variant,label,flags));
 }
 
 #endif /* hosted format */
@@ -2297,7 +2297,7 @@ static const IfsFsVolumeOpsV2 volume_ops={
     },
     .query=guarded_v2_query_volume,.sync=guarded_v2_sync_volume,.label=volume_label
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-    ,.format=guarded_format_dos1,.check=guarded_integrity_check
+    ,.format=guarded_format_classic,.check=guarded_integrity_check
 #endif
 };
 static const IfsFsGroupHeaderV2 *query_group(uint32_t id,

@@ -74,6 +74,7 @@ jobs:
           cmake -S . -B media-test -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           cmake --build media-test --target ffs-extension-media
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/portable"
+          sha256sum "$RUNNER_TEMP/portable/System/Filesystems/FFS.so"
           for profile in portable installed; do
             bash tests/extension-media.sh "$RUNNER_TEMP/$profile/System/Filesystems/FFS.so" \
                 "$oracle" "$RUNNER_TEMP/ffs-files" media-test/ffs-extension-media
