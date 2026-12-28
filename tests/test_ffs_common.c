@@ -88,9 +88,9 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(!media.writes && !media.flushes);
     /* Keep the small-block fixture on both host geometries. The native
      * 4096-byte formatter has its own extension-chain test below. */
-    IfsFsHostRuntimeV2 small=h;
-    small.logical_sector_bytes=media.sector=512u;
-    CHECK(vol->format(&small,dos,"TEST",0u)==IFS_FS_OK && media.flushes>=3u);
+    IfsFsHostRuntimeV2 legacy_host=h;
+    legacy_host.logical_sector_bytes=media.sector=512u;
+    CHECK(vol->format(&legacy_host,dos,"TEST",0u)==IFS_FS_OK && media.flushes>=3u);
     media.sector=sector;
     CHECK(!memcmp(media.bytes,"DOS",3u) && media.bytes[3]==dos);
     uint32_t root=word(media.bytes,2u);
