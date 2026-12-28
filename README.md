@@ -55,4 +55,10 @@ The canonical specification and installed manual include the historical release 
 
 The [engineering reference](docs/FFS-TECHNICAL-REFERENCE.md) incorporates the detailed format specification and worked exercises. The PDF and Markdown are one integrated reference; superseded editions remain in Git history.
 
-The offline writer supports regular-file rename, truncate and removal within the supported update profile. Release qualification exercises these operations on both installed builds with 512-byte and 4096-byte logical sectors.
+The offline writer supports regular-file edits, directory moves and removal of empty directories. It checks the new parent chain and subtree depth, updates DOS5 cache entries and returns released DOS7 blocks to the volume count.
+
+## Native relocation and recovery
+
+New relocations preserve both boot blocks. The driver copies data and replacement T_LIST blocks to disjoint free space, validates the proposed directory and allocation graph, then clears the root bitmap-valid flag. One native file header switches the active chain. The driver writes and verifies the allocation map before setting the flag again. An interrupted volume requires an explicit ownership walk and bitmap reconciliation. This profile assumes durable flushes and atomic physical sector writes on aligned 512-byte, 512e and 4096-byte hosts.
+
+The release tests interrupt all six flushes in both policies for DOS1, DOS3, DOS5 and DOS7. A separate upgrade test uses the verified 1.0.39 release to create an interrupted legacy image, corrupts a record to check refusal, then restores it for recovery. The current writer never creates a legacy locator.

@@ -382,12 +382,9 @@ static const IfsFsAllocationOpsV2 allocation_ops={
     .map=guarded_allocation_map
 };
 
-/* The native formatter leaves the second boot sector empty. During an
- * offline relocation it is a temporary redo locator, never a permanent
- * filesystem extension. Do not overwrite arbitrary foreign boot code.
- * A dirty locator blocks every ordinary mount operation until replay.
- * This profile requires 512-byte physical sectors; a torn locator is
- * rejected, never interpreted as authority for arbitrary writes. */
+/* Read the historical temporary locator only to finish outstanding
+ * transactions from earlier modules. New relocation writes standard
+ * Amiga structures and never changes either boot block. */
 static const uint8_t relocation_magic[8]={'I','F','S','F','F','S','R','1'};
 static uint32_t relocation_crc(uint32_t crc,const uint8_t *p,size_t n)
 {
@@ -398,13 +395,19 @@ static uint32_t relocation_crc(uint32_t crc,const uint8_t *p,size_t n)
     }
     return crc;
 }
-/* No implicit 512e guarantees. Locator publication and recovery use a
- * whole native host sector, including the neighbouring bitmap bytes. */
+/* A 512e host provides full 4 KiB transfers under the exclusive
+ * lease. Retain the caller's original host and adapt just our I/O view. */
 static int relocation_geometry(const IfsFsHostRuntimeV2 *h)
 {
-    const uint32_t n=h->logical_sector_bytes;
-    return (n==512u || n==4096u) && h->physical_sector_bytes==n &&
-           h->maximum_transfer_bytes>=n && !(h->volume_bytes%n);
+    const uint32_t n=h->physical_sector_bytes;
+    return (n==512u||n==4096u)&&(h->logical_sector_bytes==512u||h->logical_sector_bytes==n)&&
+           h->maximum_transfer_bytes>=n&&!(h->volume_bytes%n);
+}
+static void transfer_view(IfsFsHostRuntimeV2 *dst,const IfsFsHostRuntimeV2 *h)
+{
+    size_t n=h->structure_bytes<sizeof(*dst)?h->structure_bytes:sizeof(*dst);
+    memset(dst,0,sizeof(*dst));memcpy(dst,h,n);dst->structure_bytes=(uint32_t)n;
+    if(relocation_geometry(h))dst->logical_sector_bytes=h->physical_sector_bytes;
 }
 static int relocation_marker(uint8_t marker[512],int *pending)
 {
@@ -432,7 +435,13 @@ static int relocation_marker(uint8_t marker[512],int *pending)
     if(rc!=IFS_FS_OK)return rc;
     unsigned nonzero=0u;
     for(unsigned i=0u;i<512u;++i)nonzero|=marker[i];
-    if(!nonzero)return IFS_FS_OK;
+    if(!nonzero){
+        uint8_t root[512];
+        rc=bitmap_read(s.v.root_block,root);if(rc)return rc;
+        if(!bitmap_checksum(root,128u))return IFS_FS_CORRUPT;
+        if(bitmap_word(root,78u)==0u)*pending=2;
+        return IFS_FS_OK;
+    }
     for(unsigned i=0u;i<sizeof(relocation_magic);++i)
         if(marker[i]!=relocation_magic[i])return IFS_FS_CORRUPT;
     if(bitmap_word(marker,127u)!=relocation_crc(UINT32_MAX,marker,508u))
@@ -459,11 +468,7 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
     if(r)return r;
     /* Preserve the caller's size-versioned V2 prefix without reading
      * optional fields that an earlier host did not allocate. */
-    size_t host_bytes=h->structure_bytes<sizeof(s.io) ?
-        h->structure_bytes : sizeof(s.io);
-    memset(&s.io,0,sizeof(s.io));
-    memcpy(&s.io,h,host_bytes);
-    s.io.structure_bytes=(uint32_t)host_bytes;
+    transfer_view(&s.io,h);
     /* The native engine retains this callback context through unmount. */
     s.v.io.context=&s.io;
     s.variant=variant;s.mounted=1;
@@ -474,7 +479,8 @@ static int mount(const IfsFsHostRuntimeV2 *h,void **volume,
         uint8_t root[512];
         if(bitmap_read(880u,root)==IFS_FS_OK && bitmap_checksum(root,128u) &&
            bitmap_word(root,0u)==2u && bitmap_word(root,127u)==1u &&
-           bitmap_word(root,78u)==UINT32_MAX && bitmap_word(root,79u)==881u &&
+           (bitmap_word(root,78u)==UINT32_MAX||!bitmap_word(root,78u)) &&
+           bitmap_word(root,79u)==881u &&
            !bitmap_word(root,104u))s.floppy_map=881u;
     }
     s.handle=++s.generation;
@@ -970,6 +976,39 @@ static int dc_update(FfsTxn *t,FfsPatch *file,int remove)
     int rc=dc_change(t,file,0);
     return rc || remove ? rc : dc_change(t,file,1);
 }
+/* The integrity walk and relocation planner use a 64-level limit.
+ * Validate the proposed ancestry and all descendants before staging a
+ * directory change. Never follow a cycle to compute the new depth. */
+static int parent_depth(uint32_t parent,uint32_t moving,unsigned *depth)
+{
+    *depth=0u;
+    while(parent!=s.v.root_block){
+        if(parent==moving)return IFS_FS_INVALID;
+        if(++*depth>=64u)return IFS_FS_UNSUPPORTED;
+        uint8_t page[512];
+        int rc=bitmap_read(parent,page);if(rc)return rc;
+        if(!bitmap_checksum(page,128u)||bitmap_word(page,0u)!=2u||
+           bitmap_word(page,1u)!=parent||bitmap_word(page,127u)!=2u)return IFS_FS_CORRUPT;
+        parent=bitmap_word(page,125u);
+    }
+    return IFS_FS_OK;
+}
+static int directory_fits(const IfsFfsDropInEntry *dir,unsigned depth)
+{
+    if(depth>64u)return IFS_FS_UNSUPPORTED;
+    IfsFfsDropInDirCursor cursor={0};
+    for(;;){
+        IfsFfsDropInEntry item={0};uint8_t name[107];
+        if(s.io.cancelled&&s.io.cancelled(s.io.context))return IFS_FS_BUSY;
+        last_read_error=IFS_FS_OK;
+        int rc=ifs_ffs_enumerate(&s.v,dir,&cursor,&item,name,sizeof(name));
+        if(rc==1)return IFS_FS_OK;
+        if(rc)return last_read_error?last_read_error:IFS_FS_CORRUPT;
+        if(item.type==IFS_FFS_DIRECTORY){
+            rc=directory_fits(&item,depth+1u);if(rc)return rc;
+        }
+    }
+}
 static int grow_create(void *volume,const char *path,uint32_t type)
 {
     if(s.plan)return IFS_FS_BUSY;
@@ -1006,6 +1045,10 @@ static int grow_create(void *volume,const char *path,uint32_t type)
     rc=native->lookup(&s.v,&parent,name,n,&found);
     if(!rc)return IFS_FS_EXISTS;
     if(rc!=1)return last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;
+    if(type==IFS_FS_ENTRY_DIRECTORY){
+        unsigned depth;
+        rc=parent_depth(parent.block,0u,&depth);if(rc)return rc;
+    }
     FfsTxn t={.hint=s.growth_hint};FfsPatch *dir,*file;
     if(parent.block!=s.v.root_block) {
         rc=grow_allocated(&t,parent.block);if(rc!=IFS_FS_OK)goto done;
@@ -1280,6 +1323,12 @@ static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
     rc=native->lookup(&s.v,&parent,name,n,&found);
     if(!rc&&found.block!=header->number)return IFS_FS_EXISTS;
     if(rc&&rc!=1)return last_read_error?last_read_error:IFS_FS_CORRUPT;
+    if(bitmap_word(header->now,127u)==2u){
+        unsigned depth;
+        rc=parent_depth(parent.block,header->number,&depth);if(rc)return rc;
+        IfsFfsDropInEntry moving={.type=IFS_FFS_DIRECTORY,.block=header->number};
+        rc=directory_fits(&moving,depth+1u);if(rc)return rc;
+    }
     if((rc=unlink_header(t,header)))return rc;
     FfsPatch *dir;rc=grow_patch(t,parent.block,&dir);if(rc)return rc;
     uint32_t slot=6u+ifs_ffs_name_hash(&s.v,name,n);
@@ -1296,6 +1345,27 @@ static int rename_header(FfsTxn *t,FfsPatch *header,const char *path)
     return IFS_FS_OK;
 }
 
+static int release_directory(FfsTxn *t,const FfsPatch *entry)
+{
+    const uint8_t *raw=entry->old;
+    if(bitmap_word(raw,127u)!=2u||bitmap_word(raw,1u)!=entry->number||
+       !bitmap_checksum(raw,128u))return IFS_FS_CORRUPT;
+    for(unsigned bucket=6;bucket<78;bucket++)
+        if(bitmap_word(raw,bucket))return IFS_FS_BUSY;
+    uint32_t key=bitmap_word(raw,126u);
+    if(s.variant==5u){
+        if(!key)return IFS_FS_CORRUPT;
+        for(unsigned hops=0;key;hops++){
+            if(hops>IFS_FFS_MAX_DIRECTORY_ENTRIES)return IFS_FS_CORRUPT;
+            uint8_t page[512];
+            int rc=bitmap_read(key,page);if(rc)return rc;
+            if(!dc_page(page,key,entry->number)||bitmap_word(page,3u))return IFS_FS_CORRUPT;
+            rc=release_block(t,key);if(rc)return rc;
+            key=bitmap_word(page,4u);
+        }
+    }else if(key)return IFS_FS_UNSUPPORTED;
+    return release_block(t,entry->number);
+}
 static int stage_regular(const IfsFfsDropInEntry *e,const char *to,uint32_t size,unsigned op)
 {
     FfsTxn t={.hint=s.growth_hint};
@@ -1309,7 +1379,10 @@ static int stage_regular(const IfsFfsDropInEntry *e,const char *to,uint32_t size
     if(!rc&&op==IFS_FS_CORE_REMOVE)rc=unlink_header(&t,file);
     if(!rc&&op==IFS_FS_CORE_REMOVE&&s.variant==7u&&bitmap_word(file->now,110u))
         rc=release_block(&t,bitmap_word(file->now,110u));
-    if(!rc&&op!=IFS_FS_CORE_RENAME)rc=shrink_chain(&t,file,size,op==IFS_FS_CORE_REMOVE);
+    if(!rc&&op!=IFS_FS_CORE_RENAME){
+        if(e->type==IFS_FFS_DIRECTORY)rc=release_directory(&t,file);
+        else rc=shrink_chain(&t,file,size,op==IFS_FS_CORE_REMOVE);
+    }
     if(!rc && s.variant==5u)rc=dc_update(&t,file,op==IFS_FS_CORE_REMOVE);
     if(!rc)rc=grow_commit(&t);
     grow_release(&t);s.io.release(s.io.context,t.p);
@@ -1321,7 +1394,10 @@ static int ffs_edit(void *volume,const char *path,const char *to,uint64_t size,u
     int rc=grow_profile(volume);if(rc)return rc;
     IfsFfsDropInEntry e={0};const char *name;uint32_t n;
     rc=path_entry(path,&e,&name,&n);if(rc)return rc;
-    if(e.type!=IFS_FFS_FILE)return IFS_FS_UNSUPPORTED;
+    if(e.block==s.v.root_block)return IFS_FS_INVALID;
+    if(e.type==IFS_FFS_DIRECTORY){
+        if(op==IFS_FS_CORE_TRUNCATE)return IFS_FS_INVALID;
+    }else if(e.type!=IFS_FFS_FILE)return IFS_FS_UNSUPPORTED;
     if(size>UINT32_MAX||size>s.io.volume_bytes)return IFS_FS_NO_SPACE;
     uint64_t errors=0;rc=integrity_check(volume,0,&errors);
     if(rc||errors)return rc?rc:IFS_FS_CORRUPT;
@@ -1536,7 +1612,7 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     const uint64_t count=h->volume_bytes/FORMAT_BLOCK;
     /* The classic FFS block is 512 bytes even on a 4096-byte host sector.
      * The exclusive writer serialises partial sector updates through
-     * Common V2. Relocation still requires a separate 512-byte marker. */
+     * Common V2. Both boot blocks stay unchanged during relocation. */
     if(count<1024u || count>4194304u)return IFS_FS_UNSUPPORTED;
     const uint32_t blocks=(uint32_t)count;
     const uint32_t root=(blocks+1u)/2u;
@@ -1650,7 +1726,10 @@ static int guarded_format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
                        const char *label,uint32_t flags)
 {
     if (!v2_enter_operation()) return IFS_FS_BUSY;
-    return v2_leave_operation(format_classic(h,variant,label,flags));
+    if(!host_ok(h))return v2_leave_operation(IFS_FS_INVALID);
+    IfsFsHostRuntimeV2 aligned;
+    transfer_view(&aligned,h);
+    return v2_leave_operation(format_classic(&aligned,variant,label,flags));
 }
 
 #endif /* hosted format */
@@ -1827,20 +1906,16 @@ static int guarded_integrity_check(void *volume,uint32_t flags,uint64_t *errors)
     return v2_leave_operation(integrity_check(volume,flags,errors));
 }
 
-/* Native, read-only planning. The bitmap and namespace are verified before
- * any placement decision. Only genuinely free blocks are chosen as new
- * destinations; the original data remains allocated throughout planning.
- * This is a conservative copy-before-switch strategy. A future durable
- * execution transaction must revalidate this plan under a writable lease.
- * No EXECUTE, VERIFY or RECOVER capability is claimed by this planner. */
+/* Planning reserves disjoint data runs, growth gaps and replacement
+ * T_LIST pages without changing any on-disk allocation bit. */
 typedef struct {
-    uint32_t header,source_first,destination,blocks,reserve;
+    uint32_t header,source_first,destination,blocks,reserve,lists;
     uint32_t bytes,digest;
     int relocate;
 } FfsRelocationEntry;
 struct FfsRelocationPlan {
     uintptr_t generation;
-    uint32_t policy,journal_first,journal_blocks;
+    uint32_t policy;
     int executed;
     size_t count,capacity;
     FfsRelocationEntry *entries;
@@ -1995,24 +2070,12 @@ static int relocation_plan(void *volume,const char *path,uint32_t policy,void **
     FfsPlanner planner={plan,bitmap};
     rc=target.type==IFS_FFS_DIRECTORY?planner_directory(&planner,&target,0u):
         planner_file(&planner,&target);
-    if(rc==IFS_FS_OK) {
-        /* Journal sectors are selected from the same private free map,
-         * after all destinations and growth gaps are excluded. One run
-         * is reused for successive independent file transactions. */
-        uint32_t pages=0u;
-        for(size_t i=0u;i<plan->count;++i)
-            if(plan->entries[i].relocate) {
-                uint32_t need=(plan->entries[i].blocks+71u)/72u;
-                if(need>pages)pages=need;
-            }
-        if(pages && bs==512u) {
-            uint64_t need=2u*(maps+pages);
-            if(need>UINT32_MAX)rc=IFS_FS_NO_SPACE;
-            else {
-                plan->journal_blocks=(uint32_t)need;
-                rc=planner_run(&planner,plan->journal_blocks,&plan->journal_first);
-            }
-        }
+    if(!rc)for(size_t i=0;i<plan->count&&!rc;i++){
+        FfsRelocationEntry *e=plan->entries+i;
+        if(!e->relocate||e->blocks<=72u)continue;
+        uint32_t lists=(e->blocks-1u)/72u;
+        rc=planner_run(&planner,lists,&e->lists);
+        if(!rc)planner_take(&planner,e->lists,lists);
     }
     if(rc==IFS_FS_OK){s.plan=plan;*out=plan;plan=NULL;}
 done:
@@ -2037,12 +2100,6 @@ static void guarded_release_relocation_plan(void *volume,void *plan)
     (void)v2_leave_operation(IFS_FS_OK);
 }
 
-/* Each redo record consists of one checksummed descriptor and one full
- * native metadata sector. File data is copied to free destinations and
- * verified BEFORE publishing the locator; original data remains allocated.
- * The journal itself occupies temporary free blocks excluded from all
- * planned destinations. Replaying a committed locator is idempotent.
- * No old data is overwritten, and no filesystem worker is involved. */
 static int relocation_sector(uint32_t block,const uint8_t *data)
 {
     return ifs_fs_host_write_bytes_v2(&s.io,(uint64_t)block*512u,data,512u);
@@ -2107,22 +2164,7 @@ static int relocation_digest(uint32_t start,uint32_t blocks,uint32_t *digest)
     }
     *digest=crc;return IFS_FS_OK;
 }
-static int relocation_record(uint32_t start,uint32_t index,uint32_t target,
-                             const uint8_t data[512],uint32_t *digest)
-{
-    uint8_t tag[512]={0};
-    grow_word(tag,0u,target);
-    grow_word(tag,1u,relocation_crc(UINT32_MAX,data,512u));
-    grow_word(tag,2u,index);
-    grow_word(tag,127u,relocation_crc(UINT32_MAX,tag,508u));
-    int rc=relocation_sector(start+index*2u,tag);
-    if(rc==IFS_FS_OK)rc=relocation_sector(start+index*2u+1u,data);
-    if(rc==IFS_FS_OK) {
-        *digest=relocation_crc(*digest,tag,512u);
-        *digest=relocation_crc(*digest,data,512u);
-    }
-    return rc;
-}
+/* Legacy recovery has read access to the old records. */
 static int relocation_read_record(uint32_t start,uint32_t index,
                                   uint32_t *target,uint8_t data[512],
                                   uint32_t *digest)
@@ -2303,106 +2345,186 @@ done:
     s.io.release(s.io.context,seen);
     return rc;
 }
-static int relocation_one(FfsRelocationPlan *plan,FfsRelocationEntry *e)
+/* A new transaction publishes only native structures. Copy the file
+ * and all T_LIST blocks before switching a single T_SHORT header.
+ * The ordinary root bitmap-valid flag is the sole recovery authority.
+ * The older locator is decoded above only to recover older media. */
+static int put_native(uint32_t key,const uint8_t block[512])
 {
-    const uint32_t pages=(e->blocks+71u)/72u;
+    uint8_t check[512];
+    int rc=relocation_sector(key,block);
+    if(!rc)rc=bitmap_read(key,check);
+    if(!rc&&memcmp(check,block,512u))rc=IFS_FS_IO_ERROR;
+    return rc;
+}
+static int native_bitmap_commit(uint32_t header,const uint8_t *replacement,uint64_t *repaired)
+{
     const uint32_t maps=(s.v.blocks-2u+GROW_BITS-1u)/GROW_BITS;
-    uint32_t *data=s.io.allocate(s.io.context,(size_t)e->blocks*sizeof(*data));
-    uint32_t *keys=s.io.allocate(s.io.context,(size_t)pages*sizeof(*keys));
-    uint8_t *bitmaps=s.io.allocate(s.io.context,(size_t)maps*512u);
-    uint8_t *dirty=s.io.allocate(s.io.context,maps);
+    const uint32_t exts=maps>25u?(maps-25u+126u)/127u:0u;
+    const size_t bytes=((size_t)s.v.blocks+7u)/8u;
+    if(!maps||s.v.blocks>4194304u||s.v.hash_size!=72u||s.v.io.block_bytes!=512u)
+        return IFS_FS_UNSUPPORTED;
+    uint8_t *owners=s.io.allocate(s.io.context,bytes);
+    uint8_t *seen=s.io.allocate(s.io.context,bytes);
+    uint8_t *cache=s.variant==5u?s.io.allocate(s.io.context,bytes):NULL;
+    uint8_t *images=s.io.allocate(s.io.context,(size_t)(maps+2u)*512u);
+    uint32_t *targets=s.io.allocate(s.io.context,(size_t)(maps+2u)*sizeof(*targets));
+    uint8_t root[512],ext[512],original[512];
     int rc=IFS_FS_NO_MEMORY;
-    if(!data || !keys || !bitmaps || !dirty)goto done;
-    memset(dirty,0,maps);
-    IfsFfsDropInEntry file={.block=e->header,.size=e->bytes,.type=IFS_FFS_FILE};
-    last_read_error=IFS_FS_OK;
-    if(ifs_ffs_relocation_blocks(&s.v,&file,data,e->blocks,keys,pages)) {
-        rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;goto done;
+    if(!owners||!seen||!images||!targets||(s.variant==5u&&!cache))goto done;
+    memset(owners,0,bytes);memset(seen,0,bytes);
+    if(cache)memset(cache,0,bytes);
+    rc=bitmap_read(s.v.root_block,root);if(rc)goto done;
+    if(!bitmap_checksum(root,128u)||bitmap_word(root,0)!=2u||bitmap_word(root,127)!=1u||
+       bitmap_word(root,78u)!=(header?UINT32_MAX:0u)){rc=IFS_FS_CORRUPT;goto done;}
+    FfsIntegrity check={owners,cache,IFS_FS_OK};
+    if(integrity_claim(&check,s.v.root_block)){rc=check.status;goto done;}
+    uint32_t next=bitmap_word(root,104u);
+    for(uint32_t i=0;i<maps;i++){
+        unsigned ptr;
+        if(i<25u)ptr=bitmap_word(root,79u+i);
+        else {
+            uint32_t k=(i-25u)%127u;
+            if(!k){
+                if(next!=grow_metadata(maps+(i-25u)/127u)){rc=IFS_FS_UNSUPPORTED;goto done;}
+                if(integrity_claim(&check,next)){rc=check.status;goto done;}
+                rc=bitmap_read(next,ext);if(rc)goto done;
+                next=bitmap_word(ext,127u);
+            }
+            ptr=bitmap_word(ext,k);
+        }
+        if(ptr!=grow_metadata(i)){rc=IFS_FS_UNSUPPORTED;goto done;}
+        if(integrity_claim(&check,ptr)){rc=check.status;goto done;}
     }
-    if(data[0]!=e->source_first){rc=IFS_FS_CORRUPT;goto done;}
-    for(uint32_t i=0u;i<maps;++i) {
-        rc=bitmap_read(grow_metadata(i),bitmaps+(size_t)i*512u);
-        if(rc!=IFS_FS_OK)goto done;
-        if(!bitmap_checksum(bitmaps+(size_t)i*512u,128u)){rc=IFS_FS_CORRUPT;goto done;}
-    }
-    /* Check destination, growth gap and redo scratch against the live
-     * native bitmap before touching any free data sector. */
-    for(unsigned range=0u;range<2u;++range) {
-        uint32_t first=range?plan->journal_first:e->destination;
-        uint32_t count=range?plan->journal_blocks:e->blocks+e->reserve;
-        if(first<s.growth_first || first>=s.v.blocks || count>s.v.blocks-first) {
+    if(next||grow_metadata(maps+exts-1u)>=s.v.blocks){rc=IFS_FS_CORRUPT;goto done;}
+    uint32_t n=1u;
+    targets[0]=s.v.root_block;memcpy(images,root,512u);
+    grow_word(images,78u,UINT32_MAX);grow_checksum(images,5u);
+    if(header){
+        if(header<2u||header>=s.v.blocks||!replacement||
+           !bitmap_checksum(replacement,128u)||bitmap_word(replacement,1u)!=header){
             rc=IFS_FS_CORRUPT;goto done;
         }
-        for(uint32_t j=0u;j<count;++j) {
-            uint32_t bit=first+j-2u;
-            const uint8_t *map=bitmaps+(size_t)(bit/GROW_BITS)*512u;
-            bit%=GROW_BITS;
-            if(!(bitmap_word(map,1u+bit/32u)&(UINT32_C(1)<<(bit%32u)))) {
+        targets[n]=header;memcpy(images+(size_t)n*512u,replacement,512u);n++;
+        seen[header/8u]|=(uint8_t)(1u<<(header%8u));
+        redo_overlay=(FfsRedoOverlay){s.io.read_at,seen,images,targets,n};
+        s.io.read_at=redo_overlay_read;
+    }
+    const IfsFfsDropInEntry top=ifs_ffs_native_read_ops()->root(&s.v);
+    rc=integrity_directory(&check,&top,0u);
+    if(header){s.io.read_at=redo_overlay.read_at;redo_overlay=(FfsRedoOverlay){0};}
+    if(rc)goto done;
+    /* Native maps contain least-significant-bit-first allocation words.
+     * Preserve padding in the final map, especially on floppy images. */
+    for(uint32_t i=0u;i<maps;i++){
+        uint32_t block=grow_metadata(i);
+        rc=bitmap_read(block,original);if(rc)goto done;
+        if(!bitmap_checksum(original,128u)){rc=IFS_FS_CORRUPT;goto done;}
+        uint8_t *after=images+(size_t)n*512u;
+        memcpy(after,original,512u);
+        for(uint32_t j=0;j<GROW_BITS;j++){
+            uint32_t key=2u+i*GROW_BITS+j;
+            if(key>=s.v.blocks)break;
+            uint32_t index=1u+j/32u,mask=UINT32_C(1)<<(j%32u);
+            uint32_t value=bitmap_word(after,index);
+            grow_word(after,index,(owners[key/8u]&(1u<<(key%8u)))?value&~mask:value|mask);
+        }
+        grow_checksum(after,0u);
+        if(memcmp(after,original,512u))targets[n++]=block;
+    }
+    for(uint32_t i=0;i<n;i++)seen[targets[i]/8u]|=(uint8_t)(1u<<(targets[i]%8u));
+    int prior=s.recovery_pending;
+    rc=redo_overlay_check(seen,images,targets,n);
+    s.recovery_pending=prior;
+    if(rc)goto done;
+    if(s.io.cancelled&&s.io.cancelled(s.io.context)){rc=IFS_FS_BUSY;goto done;}
+    s.recovery_pending=1;
+    if(header){
+        grow_word(root,78u,0u);grow_checksum(root,5u);
+        rc=put_native(s.v.root_block,root);if(rc)goto done;
+        rc=relocation_flush();if(rc)goto done;
+        rc=put_native(header,replacement);if(rc)goto done;
+        rc=relocation_flush();if(rc)goto done;
+    }
+    const uint32_t first=header?2u:1u;
+    if(n>first){
+        rc=relocation_apply(targets+first,images+(size_t)first*512u,n-first);if(rc)goto done;
+        for(uint32_t i=first;i<n;i++){
+            rc=bitmap_read(targets[i],original);if(rc)goto done;
+            if(memcmp(original,images+(size_t)i*512u,512u)){rc=IFS_FS_IO_ERROR;goto done;}
+        }
+    }
+    rc=relocation_flush();if(rc)goto done;
+    rc=put_native(s.v.root_block,images);if(rc)goto done;
+    rc=relocation_flush();if(rc)goto done;
+    s.recovery_pending=0;s.write_fault=0;
+    if(repaired){*repaired=1;s.growth_ready=0;}
+done:
+    if(targets)s.io.release(s.io.context,targets);
+    if(images)s.io.release(s.io.context,images);
+    if(cache)s.io.release(s.io.context,cache);
+    if(seen)s.io.release(s.io.context,seen);
+    if(owners)s.io.release(s.io.context,owners);
+    return rc;
+}
+static int relocation_one(FfsRelocationEntry *e)
+{
+    const uint32_t pages=(e->blocks+71u)/72u;
+    uint32_t *data=s.io.allocate(s.io.context,(size_t)e->blocks*sizeof(*data));
+    uint32_t *keys=s.io.allocate(s.io.context,(size_t)pages*sizeof(*keys));
+    int rc=IFS_FS_NO_MEMORY;
+    if(!data||!keys)goto done;
+    IfsFfsDropInEntry file={.block=e->header,.size=e->bytes,.type=IFS_FFS_FILE};
+    last_read_error=IFS_FS_OK;
+    if(ifs_ffs_relocation_blocks(&s.v,&file,data,e->blocks,keys,pages)){
+        rc=last_read_error!=IFS_FS_OK?last_read_error:IFS_FS_CORRUPT;goto done;
+    }
+    if(data[0]!=e->source_first||keys[0]!=e->header){rc=IFS_FS_CORRUPT;goto done;}
+    uint8_t raw[512],header[512];
+    uint32_t loaded=UINT32_MAX;
+    for(unsigned range=0;range<2u;range++){
+        uint32_t first=range?e->lists:e->destination;
+        uint32_t count=range?pages-1u:e->blocks+e->reserve;
+        if(!count)continue;
+        if(first<s.growth_first||first>=s.v.blocks||count>s.v.blocks-first){
+            rc=IFS_FS_CORRUPT;goto done;
+        }
+        for(unsigned j=0;j<count;j++){
+            uint32_t rel=first+j-2u,index=rel/GROW_BITS,bit=rel%GROW_BITS;
+            if(index!=loaded){
+                rc=bitmap_read(grow_metadata(index),raw);if(rc)goto done;
+                if(!bitmap_checksum(raw,128u)){rc=IFS_FS_CORRUPT;goto done;}
+                loaded=index;
+            }
+            if(!(bitmap_word(raw,1u+bit/32u)&(UINT32_C(1)<<(bit%32u)))){
                 rc=IFS_FS_CORRUPT;goto done;
             }
         }
     }
-    uint8_t raw[512],copy[512];
     uint32_t digest=UINT32_MAX;
-    for(uint32_t i=0u;i<e->blocks;++i) {
-        if(s.io.cancelled && s.io.cancelled(s.io.context)){rc=IFS_FS_BUSY;goto done;}
-        uint32_t old=data[i]-2u,newbit=e->destination+i-2u;
-        uint32_t oi=old/GROW_BITS,ni=newbit/GROW_BITS;
-        old%=GROW_BITS;newbit%=GROW_BITS;
-        uint8_t *om=bitmaps+(size_t)oi*512u,*nm=bitmaps+(size_t)ni*512u;
-        uint32_t ow=1u+old/32u,nw=1u+newbit/32u;
-        uint32_t ob=UINT32_C(1)<<(old%32u),nb=UINT32_C(1)<<(newbit%32u);
-        if(bitmap_word(om,ow)&ob || !(bitmap_word(nm,nw)&nb)) {
-            rc=IFS_FS_CORRUPT;goto done;
-        }
-        grow_word(om,ow,bitmap_word(om,ow)|ob);
-        grow_word(nm,nw,bitmap_word(nm,nw)&~nb);
-        dirty[oi]=dirty[ni]=1;
-        rc=bitmap_read(data[i],raw);
-        if(rc==IFS_FS_OK)rc=relocation_sector(e->destination+i,raw);
-        if(rc==IFS_FS_OK)rc=bitmap_read(e->destination+i,copy);
-        if(rc!=IFS_FS_OK)goto done;
-        if(memcmp(raw,copy,512u)){rc=IFS_FS_IO_ERROR;goto done;}
+    for(uint32_t i=0u;i<e->blocks;i++){
+        if(s.io.cancelled&&s.io.cancelled(s.io.context)){rc=IFS_FS_BUSY;goto done;}
+        rc=bitmap_read(data[i],raw);if(rc)goto done;
+        rc=put_native(e->destination+i,raw);if(rc)goto done;
         digest=relocation_crc(digest,raw,512u);
     }
-    /* Durable data before durable redo, then durable publication. */
-    rc=relocation_flush();if(rc!=IFS_FS_OK)goto done;
-    uint32_t records=0u,crc=UINT32_MAX,logical=0u;
-    for(uint32_t i=0u;i<pages;++i) {
-        rc=bitmap_read(keys[i],raw);if(rc!=IFS_FS_OK)goto done;
+    rc=relocation_flush();if(rc)goto done;
+    for(uint32_t i=0;i<pages;i++){
+        uint32_t offset=i*72u,count=e->blocks-offset<72u?e->blocks-offset:72u;
+        rc=bitmap_read(keys[i],raw);if(rc)goto done;
         if(!bitmap_checksum(raw,128u)){rc=IFS_FS_CORRUPT;goto done;}
-        const uint32_t count=e->blocks-logical<72u?e->blocks-logical:72u;
-        for(uint32_t k=0u;k<72u;++k)
-            grow_word(raw,77u-k,k<count?e->destination+logical+k:0u);
-        if(!i || bitmap_word(raw,4u))grow_word(raw,4u,e->destination+logical);
+        if(i)grow_word(raw,1u,e->lists+i-1u);
+        for(unsigned j=0;j<72u;j++)grow_word(raw,77u-j,j<count?e->destination+offset+j:0u);
+        if(!i||bitmap_word(raw,4u))grow_word(raw,4u,e->destination+offset);
+        grow_word(raw,126u,i+1u<pages?e->lists+i:0u);
         grow_checksum(raw,5u);
-        rc=relocation_record(plan->journal_first,records++,keys[i],raw,&crc);
-        if(rc!=IFS_FS_OK)goto done;
-        logical+=count;
+        if(i){rc=put_native(e->lists+i-1u,raw);if(rc)goto done;}
+        else memcpy(header,raw,512u);
     }
-    for(uint32_t i=0u;i<maps;++i)if(dirty[i]) {
-        uint8_t *map=bitmaps+(size_t)i*512u;grow_checksum(map,0u);
-        rc=relocation_record(plan->journal_first,records++,grow_metadata(i),map,&crc);
-        if(rc!=IFS_FS_OK)goto done;
-    }
-    if(records>plan->journal_blocks/2u){rc=IFS_FS_CORRUPT;goto done;}
-    rc=relocation_flush();if(rc!=IFS_FS_OK)goto done;
-    if(s.io.cancelled && s.io.cancelled(s.io.context)){rc=IFS_FS_BUSY;goto done;}
-    memset(raw,0,sizeof(raw));memcpy(raw,relocation_magic,sizeof(relocation_magic));
-    grow_word(raw,2u,plan->journal_first);grow_word(raw,3u,records);
-    grow_word(raw,4u,e->header);grow_word(raw,5u,e->destination);
-    grow_word(raw,6u,e->blocks);grow_word(raw,7u,pages);
-    grow_word(raw,8u,crc);grow_word(raw,9u,digest);
-    grow_word(raw,10u,s.v.blocks);grow_word(raw,11u,s.v.root_block);
-    grow_word(raw,127u,relocation_crc(UINT32_MAX,raw,508u));
-    s.recovery_pending=1;
-    rc=relocation_sector(1u,raw);
-    if(rc==IFS_FS_OK)rc=relocation_flush();
-    if(rc==IFS_FS_OK)rc=relocation_replay(raw,NULL);
-    if(rc==IFS_FS_OK)e->digest=digest;
+    rc=relocation_flush();if(rc)goto done;
+    rc=native_bitmap_commit(e->header,header,NULL);
+    if(!rc)e->digest=digest;
 done:
-    if(dirty)s.io.release(s.io.context,dirty);
-    if(bitmaps)s.io.release(s.io.context,bitmaps);
     if(keys)s.io.release(s.io.context,keys);
     if(data)s.io.release(s.io.context,data);
     return rc;
@@ -2426,7 +2548,7 @@ static int relocation_execute(void *volume,void *opaque,uint64_t *moved)
     for(size_t i=0u;i<s.plan->count;++i) {
         FfsRelocationEntry *e=&s.plan->entries[i];
         if(e->relocate) {
-            rc=relocation_one(s.plan,e);if(rc!=IFS_FS_OK)return rc;
+            rc=relocation_one(e);if(rc!=IFS_FS_OK)return rc;
             *moved+=(uint64_t)e->blocks*512u;
         }
     }
@@ -2490,6 +2612,7 @@ static int relocation_recover(void *volume,uint32_t flags,uint64_t *repaired)
         return rc;
     }
     s.recovery_pending=1;
+    if(pending==2)return native_bitmap_commit(0u,NULL,repaired);
     return relocation_replay(marker,repaired);
 }
 static int guarded_relocation_execute(void *volume,void *plan,uint64_t *moved)

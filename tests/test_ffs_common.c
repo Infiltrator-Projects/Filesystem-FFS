@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 extern const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void);
-typedef struct {uint8_t *bytes,*durable;uint64_t size;unsigned writes,flushes,fail_flush,sector;} Media;
+typedef struct {uint8_t *bytes,*durable;uint64_t size;unsigned writes,flushes,fail_flush,sector,write_sector;} Media;
 static int rd(void *ctx,uint64_t at,void *out,uint32_t n)
 {
     Media *m=ctx;
@@ -18,7 +18,7 @@ static int rd(void *ctx,uint64_t at,void *out,uint32_t n)
 static int wr(void *ctx,uint64_t at,const void *in,uint32_t n)
 {
     Media *m=ctx;
-    const uint32_t sector=m->sector?m->sector:512u;
+    const uint32_t sector=m->write_sector?m->write_sector:(m->sector?m->sector:512u);
     if(at%sector || n%sector || n>4096u || at>m->size || n>m->size-at)return -1;
     memcpy(m->bytes+at,in,n);++m->writes;return 0;
 }
@@ -287,6 +287,34 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(core->directory_entry(session,"/Dir/Sub",1u,&entry)==IFS_FS_END);
     const uint8_t nested[]={0,0x31,0x7f,0xff};
     CHECK(core->write(session,"/Dir/Sub/Leaf.bin",0u,nested,sizeof(nested))==IFS_FS_OK);
+    /* A directory move keeps its native header. Check rollback on a
+     * failed barrier, descendant visibility and complete cache release. */
+    IfsFsVolumeInfoV2 snapshot={.structure_bytes=sizeof snapshot};
+    CHECK(vol->query(session,&snapshot)==IFS_FS_OK);
+    CHECK(core->create(session,"/Stage",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    before=media.writes;
+    CHECK(core->rename(session,"/Dir","/dir/sub/bad")==IFS_FS_INVALID);
+    CHECK(core->rename(session,"/Dir/Sub","/Stage")==IFS_FS_EXISTS);
+    CHECK(core->remove(session,"/Dir")==IFS_FS_BUSY);
+    CHECK(core->remove(session,"/Dir/Sub")==IFS_FS_BUSY);
+    CHECK(core->truncate(session,"/Dir",0u)==IFS_FS_INVALID);
+    CHECK(core->remove(session,"/")==IFS_FS_INVALID);
+    CHECK(media.writes==before);
+    media.fail_flush=media.flushes+1u;
+    CHECK(core->rename(session,"/Dir/Sub","/Stage/New")==IFS_FS_IO_ERROR);
+    media.fail_flush=0u;
+    CHECK(core->stat(session,"/Dir/Sub/Leaf.bin",&entry)==IFS_FS_OK);
+    CHECK(core->stat(session,"/Stage/New",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->rename(session,"/Dir/Sub","/Stage/New")==IFS_FS_OK);
+    CHECK(core->unmount(session)==IFS_FS_OK);
+    CHECK(core->mount(&h,&session,&info)==IFS_FS_OK);
+    CHECK(core->stat(session,"/dir/sub",&entry)==IFS_FS_NOT_FOUND);
+    CHECK(core->stat(session,"/STAGE/new/leaf.bin",&entry)==IFS_FS_OK);
+    CHECK(core->rename(session,"/stage/new","/Dir/Sub")==IFS_FS_OK);
+    CHECK(core->remove(session,"/stage")==IFS_FS_OK);
+    CHECK(vol->query(session,&info)==IFS_FS_OK&&info.free_bytes==snapshot.free_bytes);
+    uint64_t issues=99u;
+    CHECK(vol->check(session,0,&issues)==IFS_FS_OK&&!issues);
     uint8_t a[65536],b[65536],copy[65536];
     memset(a,0x35,sizeof(a));memset(b,0x78,sizeof(b));
     for(unsigned i=0;i<4u;++i) {
@@ -400,8 +428,8 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(core->unmount(session)==IFS_FS_OK);
     CHECK(core->mount(&h,&session,&info)==IFS_FS_OK);
     CHECK(map->plan(session,"/",10u,&plan)==IFS_FS_OK && plan);
-    /* Fail after the redo locator is written. A cold writable mount
-     * must block ordinary reads until actual provider replay completes. */
+    /* Fail on the dirty-root barrier, before switching a header. */
+    uint8_t pristine[1024];memcpy(pristine,media.bytes,sizeof pristine);
     media.fail_flush=media.flushes+3u;
     CHECK(map->execute(session,plan,&moved)==IFS_FS_IO_ERROR);
     map->release_plan(session,plan);plan=NULL;
@@ -411,19 +439,16 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(core->mount(&h,&session,&info)==IFS_FS_OK && session);
     CHECK(core->stat(session,"/A.BIN",&entry)!=IFS_FS_OK);
     uint64_t repaired=0u;
-    /* Damage a journal record while the durable locator remains present.
-     * Recovery must fail before writing any live metadata, then accept
-     * the independently restored record on a subsequent attempt. */
-    const uint32_t journal=word(media.bytes+512u,2u);
-    CHECK(journal>=2u && journal+1u<blocks);
-    uint8_t *redo=media.bytes+(uint64_t)(journal+1u)*512u;
-    const uint8_t original_redo=redo[101u];
-    redo[101u]^=1u;
+    CHECK(!memcmp(media.bytes,pristine,sizeof pristine)&&word(r,78u)==0u);
+    /* No metadata may be written if a referenced native page is bad. */
+    uint8_t *map_bytes=media.bytes+(uint64_t)word(r,79u)*512u;
+    map_bytes[101]^=1u;
     before=media.writes;
     CHECK(map->recover(session,0u,&repaired)==IFS_FS_CORRUPT &&
           !repaired && media.writes==before);
-    redo[101u]=original_redo;
+    map_bytes[101]^=1u;
     CHECK(map->recover(session,0u,&repaired)==IFS_FS_OK && repaired);
+    CHECK(!memcmp(media.bytes,pristine,sizeof pristine)&&word(r,78u)==UINT32_MAX);
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
     CHECK(map->plan(session,"/",10u,&plan)==IFS_FS_OK && plan);
     CHECK(map->execute(session,plan,&moved)==IFS_FS_OK);
@@ -453,7 +478,7 @@ done:
  * policies. The earlier test separately covers writes surviving a failed flush.
  */
 static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
-                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary,unsigned sector,uint32_t dos)
+                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary,unsigned sector,unsigned physical,uint32_t dos)
 {
     Media media={.size=8192u*512u,.sector=sector};
     media.bytes=calloc(1,(size_t)media.size);
@@ -473,7 +498,9 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     IfsFsVolumeInfoV2 info={.structure_bytes=sizeof(info)};
     uint8_t a[8192],b[8192],copy[8192];
     for(size_t i=0;i<sizeof(a);++i){a[i]=(uint8_t)(i*13u+3u);b[i]=(uint8_t)(i*29u+7u);}
+    h.physical_sector_bytes=ro.physical_sector_bytes=physical;
     CHECK(vol->format(&h,dos,"POWERLOSS",0u)==IFS_FS_OK);
+    uint8_t boot[1024];memcpy(boot,media.bytes,sizeof boot);
     CHECK(core->mount(&h,&session,&info)==IFS_FS_OK);
     CHECK(core->create(session,"/A",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(session,"/B",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
@@ -486,6 +513,7 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     CHECK(defrag->map(session,"/A",15u,ext,2u,&n)==IFS_FS_OK && n==2u);
     CHECK(ext[1].physical_offset!=ext[0].physical_offset+ext[0].length);
     CHECK(defrag->plan(session,"/",policy,&plan)==IFS_FS_OK && plan);
+    media.write_sector=physical;
     media.fail_flush=media.flushes+boundary;
     uint64_t moved=0u;
     CHECK(defrag->execute(session,plan,&moved)==IFS_FS_IO_ERROR);
@@ -493,6 +521,8 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     CHECK(core->unmount(session)==IFS_FS_OK);session=NULL;
     memcpy(media.bytes,media.durable,(size_t)media.size);
     media.fail_flush=0u;
+    CHECK(!memcmp(boot,media.bytes,sizeof boot));
+    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*512u,78u)==(boundary>=4u?0u:UINT32_MAX));
     if(boundary>=4u){
         CHECK(core->mount(&ro,&session,&info)==IFS_FS_BUSY && !session);
     } else {
@@ -503,6 +533,9 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     uint64_t repaired=0u,errors=UINT64_MAX;
     CHECK(defrag->recover(session,0u,&repaired)==IFS_FS_OK);
     CHECK((repaired!=0u)==(boundary>=4u));
+    CHECK(!memcmp(boot,media.bytes,sizeof boot));
+    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*512u,78u)==UINT32_MAX);
+    CHECK(defrag->recover(session,0u,&repaired)==IFS_FS_OK&&!repaired);
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
     CHECK(defrag->plan(session,"/",policy,&plan)==IFS_FS_OK && plan);
     CHECK(defrag->execute(session,plan,&moved)==IFS_FS_OK);
@@ -575,13 +608,14 @@ int main(void)
            format_test(core,volume,131072u,512u,dos) ||
            format_test(core,volume,131072u,4096u,dos))return 1;
         for(unsigned policy=0u;policy<=10u;policy+=10u)
-            for(unsigned boundary=1u;boundary<=5u;++boundary)
-                if(power_loss_test(core,volume,defrag,policy,boundary,512u,dos) ||
-                   power_loss_test(core,volume,defrag,policy,boundary,4096u,dos))return 1;
+            for(unsigned boundary=1u;boundary<=6u;++boundary)
+                if(power_loss_test(core,volume,defrag,policy,boundary,512u,512u,dos) ||
+                   power_loss_test(core,volume,defrag,policy,boundary,4096u,4096u,dos) ||
+                   power_loss_test(core,volume,defrag,policy,boundary,512u,4096u,dos))return 1;
         printf("FFS DOS%u format, case folding, growth, relocation and replay PASS\n",dos);
     }
     puts("FFS-4096-HOST-REPLAY-AND-FRAGMENTED-FILES-PASS");
-    puts("FFS-POWER-LOSS-ALL-FIVE-BARRIERS-BOTH-POLICIES-PASS");
+    puts("FFS-NATIVE-BITMAP-SIX-BARRIERS-512-512E-4KN-BOTH-POLICIES-PASS");
     puts("FFS-DOS1-FORMAT-BOOT-CHECKSUM-BITMAP-EXTENSION-AND-MOUNT-PASS");
     puts("FFS-STRICT-COMMON-V2-CONTRACT-PASS");
     return 0;
