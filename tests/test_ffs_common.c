@@ -41,7 +41,7 @@ static uint32_t word(const uint8_t *p,unsigned n)
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"FFS format line %d: %s\n",__LINE__,#x);goto done;}}while(0)
 /* Validate complete allocation paging independently against the
  * formatter's measured free count and physical volume size. */
-static int allocation_test(void *session,uint64_t size,uint64_t free_expected)
+static int allocation_test(void *session,uint64_t size,uint64_t free_expected,uint32_t block)
 {
     const IfsFsAllocationOpsV2 *ops=(const void*)
         ifs_fs_group_v2(infiltrator_filesystem_api_v2(),IFS_FS_GROUP_ALLOCATION);
@@ -63,7 +63,7 @@ static int allocation_test(void *session,uint64_t size,uint64_t free_expected)
         if(next<=at)return 1;
         at=next;
     }
-    return at!=size || unknown || reserved!=1024u || !allocated ||
+    return at!=size || unknown || reserved!=2u*block || !allocated ||
         free_bytes!=free_expected || free_bytes+reserved+allocated!=size;
 }
 static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
@@ -86,7 +86,12 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(vol->format(&h,6u,"TEST",0u)==IFS_FS_UNSUPPORTED);
     CHECK(vol->format(&h,dos,"Bad:name",0u)==IFS_FS_INVALID);
     CHECK(!media.writes && !media.flushes);
-    CHECK(vol->format(&h,dos,"TEST",0u)==IFS_FS_OK && media.flushes>=3u);
+    /* Keep the small-block fixture on both host geometries. The native
+     * 4096-byte formatter has its own extension-chain test below. */
+    IfsFsHostRuntimeV2 small=h;
+    small.logical_sector_bytes=media.sector=512u;
+    CHECK(vol->format(&small,dos,"TEST",0u)==IFS_FS_OK && media.flushes>=3u);
+    media.sector=sector;
     CHECK(!memcmp(media.bytes,"DOS",3u) && media.bytes[3]==dos);
     uint32_t root=word(media.bytes,2u);
     CHECK(root==(blocks+1u)/2u);
@@ -132,7 +137,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(core->mount(&ro,&session,&info)==IFS_FS_BUSY && !session);
     ro.capabilities&=~IFS_FS_HOST_CANCEL;ro.cancelled=NULL;
     CHECK(core->mount(&ro,&session,&info)==IFS_FS_OK && session);
-    CHECK(info.variant==dos && info.total_bytes==media.size);
+    CHECK(info.variant==dos && info.block_bytes==512u && info.total_bytes==media.size);
     char label[64],small[2]={'X','X'};
     uint32_t label_bytes=UINT32_MAX;
     CHECK(vol->label && !vol->set_label);
@@ -145,7 +150,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(info.free_bytes==expected);
     info.free_bytes=0u;
     CHECK(vol->query(session,&info)==IFS_FS_OK && info.free_bytes==expected);
-    CHECK(!allocation_test(session,media.size,expected));
+    CHECK(!allocation_test(session,media.size,expected,info.block_bytes));
     /* A damaged bitmap checksum cannot become a plausible free count. */
     uint8_t *first_map=media.bytes+(uint64_t)word(r,79u)*512u;
     first_map[0]^=1u;
@@ -184,7 +189,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     }
     CHECK(core->mount(&ro,&session,&info)==IFS_FS_OK && session);
     CHECK(vol->query(session,&info)==IFS_FS_OK && info.free_bytes==expected);
-    CHECK(!allocation_test(session,media.size,expected));
+    CHECK(!allocation_test(session,media.size,expected,info.block_bytes));
     CHECK(core->stat(session,"/",&entry)==IFS_FS_OK && entry.type==IFS_FS_ENTRY_DIRECTORY);
     CHECK(core->directory_entry(session,"/",0u,&entry)==IFS_FS_END);
     CHECK(vol->format(&h,dos,"TEST",0u)==IFS_FS_BUSY);
@@ -348,7 +353,7 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
               batch[i].physical_offset==single.physical_offset &&
               batch[i].length==single.length);
     }
-    CHECK(!allocation_test(session,media.size,info.free_bytes));
+    CHECK(!allocation_test(session,media.size,info.free_bytes,info.block_bytes));
     uint64_t errors=UINT64_MAX;
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
     /* Real fragmented files, not synthetic extent declarations. Planning
@@ -467,18 +472,78 @@ static int format_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
     CHECK(core->read(session,"/Dir/Sub/Leaf.bin",0u,copy,sizeof(nested))==IFS_FS_OK &&
           !memcmp(copy,nested,sizeof(nested)));
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
-    CHECK(!allocation_test(session,media.size,info.free_bytes));
+    CHECK(!allocation_test(session,media.size,info.free_bytes,info.block_bytes));
     CHECK(core->unmount(session)==IFS_FS_OK);
     result=0;
 done:
     free(media.bytes);return result;
 }
+/* A 4096-byte header holds 968 data pointers. Cross that boundary,
+ * relocate the continuation and remount through a 512-byte device. */
+static int large_blocks(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
+                        const IfsFsDefragOpsV2 *defrag,unsigned dos)
+{
+    int result=1;
+    Media media={.size=16u*1024u*1024u,.sector=4096u};
+    media.bytes=calloc(1,(size_t)media.size);
+    if(!media.bytes)return 1;
+    IfsFsHostRuntimeV2 h={
+        .abi_version=IFS_FS_HOST_ABI_V2,.structure_bytes=sizeof(h),
+        .capabilities=IFS_FS_HOST_EXCLUSIVE|IFS_FS_HOST_DURABLE,
+        .volume_bytes=media.size,.logical_sector_bytes=4096u,
+        .physical_sector_bytes=4096u,.maximum_transfer_bytes=4096u,
+        .context=&media,.read_at=rd,.write_at=wr,.flush=flush,
+        .allocate=alloc,.release=rel
+    };
+    IfsFsVolumeInfoV2 info={.structure_bytes=sizeof info};
+    void *session=NULL,*plan=NULL;
+    uint64_t errors=0,moved=0;
+    uint8_t data[65536],copy[65536];
+    CHECK(vol->format(&h,dos,"Wide",0)==IFS_FS_OK);
+    const uint8_t *root=media.bytes+word(media.bytes,2u)*4096u;
+    CHECK(word(root,3u)==968u && word(root,974u)==UINT32_MAX);
+    CHECK(core->mount(&h,&session,&info)==IFS_FS_OK && info.block_bytes==4096u);
+    CHECK(core->create(session,"/DIR",IFS_FS_ENTRY_DIRECTORY)==IFS_FS_OK);
+    CHECK(core->create(session,"/FILE",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    for(unsigned i=0;i<62;i++){
+        memset(data,i+1u,sizeof data);
+        CHECK(core->write(session,"/FILE",(uint64_t)i*sizeof data,data,sizeof data)==IFS_FS_OK);
+        if(!i)CHECK(core->create(session,"/OTHER",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
+    }
+    CHECK(core->rename(session,"/FILE","/DIR/TEST")==IFS_FS_OK);
+    CHECK(!vol->check(session,0,&errors)&&!errors);
+    CHECK(!defrag->plan(session,"/",10,&plan)&&plan);
+    CHECK(!defrag->execute(session,plan,&moved)&&moved>=62u*sizeof data);
+    CHECK(!defrag->verify(session,plan));
+    defrag->release_plan(session,plan);plan=NULL;
+    CHECK(!core->unmount(session));session=NULL;
+    media.sector=h.logical_sector_bytes=h.physical_sector_bytes=512u;
+    CHECK(!core->mount(&h,&session,&info)&&info.block_bytes==4096u);
+    for(unsigned i=0;i<62;i++){
+        memset(data,i+1u,sizeof data);
+        CHECK(!core->read(session,"/DIR/TEST",(uint64_t)i*sizeof data,copy,sizeof copy));
+        CHECK(!memcmp(copy,data,sizeof copy));
+    }
+    CHECK(!core->truncate(session,"/DIR/TEST",4097u));
+    CHECK(!core->remove(session,"/DIR/TEST"));
+    CHECK(!core->remove(session,"/DIR"));
+    CHECK(!core->remove(session,"/OTHER"));
+    CHECK(!vol->check(session,0,&errors)&&!errors);
+    CHECK(!core->unmount(session));session=NULL;
+    result=0;
+done:
+    if(plan)defrag->release_plan(session,plan);
+    if(session)(void)core->unmount(session);
+    free(media.bytes);
+    return result;
+}
+
 /* A failed barrier loses every write since the previous successful flush.
- * Cold-mount the durable image for all five publication boundaries and both
+ * Cold-mount the durable image for all six publication boundaries and both
  * policies. The earlier test separately covers writes surviving a failed flush.
  */
 static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vol,
-                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary,unsigned sector,unsigned physical,uint32_t dos)
+                           const IfsFsDefragOpsV2 *defrag,uint32_t policy,unsigned boundary,unsigned sector,unsigned physical,uint32_t dos,unsigned block)
 {
     Media media={.size=8192u*512u,.sector=sector};
     media.bytes=calloc(1,(size_t)media.size);
@@ -499,9 +564,13 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     uint8_t a[8192],b[8192],copy[8192];
     for(size_t i=0;i<sizeof(a);++i){a[i]=(uint8_t)(i*13u+3u);b[i]=(uint8_t)(i*29u+7u);}
     h.physical_sector_bytes=ro.physical_sector_bytes=physical;
-    CHECK(vol->format(&h,dos,"POWERLOSS",0u)==IFS_FS_OK);
-    uint8_t boot[1024];memcpy(boot,media.bytes,sizeof boot);
-    CHECK(core->mount(&h,&session,&info)==IFS_FS_OK);
+    IfsFsHostRuntimeV2 writer=h;
+    media.sector=writer.logical_sector_bytes=block;
+    CHECK(vol->format(&writer,dos,"POWERLOSS",0u)==IFS_FS_OK);
+    media.sector=sector;
+    uint8_t boot[8192];
+    memcpy(boot,media.bytes,2u*block);
+    CHECK(core->mount(&h,&session,&info)==IFS_FS_OK && info.block_bytes==block);
     CHECK(core->create(session,"/A",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     CHECK(core->create(session,"/B",IFS_FS_ENTRY_FILE)==IFS_FS_OK);
     for(unsigned i=0;i<4u;++i){
@@ -510,7 +579,7 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     }
     CHECK(vol->sync(session)==IFS_FS_OK);
     IfsFsExtentV2 ext[2];uint32_t n=0u;
-    CHECK(defrag->map(session,"/A",15u,ext,2u,&n)==IFS_FS_OK && n==2u);
+    CHECK(defrag->map(session,"/A",sizeof(a)/block-1u,ext,2u,&n)==IFS_FS_OK && n==2u);
     CHECK(ext[1].physical_offset!=ext[0].physical_offset+ext[0].length);
     CHECK(defrag->plan(session,"/",policy,&plan)==IFS_FS_OK && plan);
     media.write_sector=physical;
@@ -521,8 +590,8 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     CHECK(core->unmount(session)==IFS_FS_OK);session=NULL;
     memcpy(media.bytes,media.durable,(size_t)media.size);
     media.fail_flush=0u;
-    CHECK(!memcmp(boot,media.bytes,sizeof boot));
-    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*512u,78u)==(boundary>=4u?0u:UINT32_MAX));
+    CHECK(!memcmp(boot,media.bytes,2u*block));
+    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*block,block/4u-50u)==(boundary>=4u?0u:UINT32_MAX));
     if(boundary>=4u){
         CHECK(core->mount(&ro,&session,&info)==IFS_FS_BUSY && !session);
     } else {
@@ -533,8 +602,8 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
     uint64_t repaired=0u,errors=UINT64_MAX;
     CHECK(defrag->recover(session,0u,&repaired)==IFS_FS_OK);
     CHECK((repaired!=0u)==(boundary>=4u));
-    CHECK(!memcmp(boot,media.bytes,sizeof boot));
-    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*512u,78u)==UINT32_MAX);
+    CHECK(!memcmp(boot,media.bytes,2u*block));
+    CHECK(word(media.bytes+(uint64_t)word(boot,2u)*block,block/4u-50u)==UINT32_MAX);
     CHECK(defrag->recover(session,0u,&repaired)==IFS_FS_OK&&!repaired);
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
     CHECK(defrag->plan(session,"/",policy,&plan)==IFS_FS_OK && plan);
@@ -548,7 +617,7 @@ static int power_loss_test(const IfsFsCoreOpsV2 *core,const IfsFsVolumeOpsV2 *vo
         CHECK(core->read(session,"/B",(uint64_t)i*sizeof(b),copy,sizeof(b))==IFS_FS_OK && !memcmp(copy,b,sizeof(b)));
     }
     CHECK(vol->check(session,0u,&errors)==IFS_FS_OK && !errors);
-    CHECK(!allocation_test(session,media.size,info.free_bytes));
+    CHECK(!allocation_test(session,media.size,info.free_bytes,info.block_bytes));
     CHECK(core->unmount(session)==IFS_FS_OK);session=NULL;
     result=0;
 done:
@@ -602,16 +671,18 @@ int main(void)
     IfsFsFormatProfileV2 p={.structure_bytes=sizeof p};
     if(!format || !format->get_default || format->get_default(&p) ||
        !ifs_fs_format_profile_v2_valid(&p) || p.format_variant!=1u ||
-       p.probe_variant!=1u || p.exact_block_bytes!=512u)return 1;
+       p.probe_variant!=1u || p.exact_block_bytes!=0u)return 1;
     for(unsigned dos=1u;dos<=7u;dos+=2u){
         if(format_test(core,volume,8192u,512u,dos) ||
            format_test(core,volume,131072u,512u,dos) ||
-           format_test(core,volume,131072u,4096u,dos))return 1;
+           format_test(core,volume,131072u,4096u,dos) ||
+           large_blocks(core,volume,defrag,dos))return 1;
         for(unsigned policy=0u;policy<=10u;policy+=10u)
             for(unsigned boundary=1u;boundary<=6u;++boundary)
-                if(power_loss_test(core,volume,defrag,policy,boundary,512u,512u,dos) ||
-                   power_loss_test(core,volume,defrag,policy,boundary,4096u,4096u,dos) ||
-                   power_loss_test(core,volume,defrag,policy,boundary,512u,4096u,dos))return 1;
+                if(power_loss_test(core,volume,defrag,policy,boundary,512u,512u,dos,512u) ||
+                   power_loss_test(core,volume,defrag,policy,boundary,4096u,4096u,dos,512u) ||
+                   power_loss_test(core,volume,defrag,policy,boundary,4096u,4096u,dos,4096u) ||
+                   power_loss_test(core,volume,defrag,policy,boundary,512u,4096u,dos,512u))return 1;
         printf("FFS DOS%u format, case folding, growth, relocation and replay PASS\n",dos);
     }
     puts("FFS-4096-HOST-REPLAY-AND-FRAGMENTED-FILES-PASS");
