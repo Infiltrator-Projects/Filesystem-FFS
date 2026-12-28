@@ -1611,7 +1611,7 @@ static uint32_t format_metadata_block(uint32_t ordinal,uint32_t root)
     const uint32_t block=ordinal+2u;
     return block>=root?block+1u:block;
 }
-static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
+static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t bs,uint32_t variant,
                        const char *label,uint32_t flags)
 {
     if(!host_ok(h))return IFS_FS_INVALID;
@@ -1620,9 +1620,9 @@ static int format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
        !(h->capabilities&IFS_FS_HOST_DURABLE))return IFS_FS_ACCESS;
     if(s.mounted)return IFS_FS_BUSY;
     if((variant!=0u && variant!=1u && variant!=3u && variant!=5u && variant!=7u) || flags ||
-       (h->logical_sector_bytes!=512u && h->logical_sector_bytes!=4096u))
+       (bs!=512u && bs!=4096u))
         return IFS_FS_UNSUPPORTED;
-    const uint32_t bs=h->logical_sector_bytes,words=bs/4u;
+    const uint32_t words=bs/4u;
     const uint32_t extension_maps=words-1u,map_bits=extension_maps*32u;
     if(h->volume_bytes%bs)return IFS_FS_UNSUPPORTED;
     const uint64_t count=h->volume_bytes/bs;
@@ -1746,7 +1746,9 @@ static int guarded_format_classic(const IfsFsHostRuntimeV2 *h,uint32_t variant,
     if(!host_ok(h))return v2_leave_operation(IFS_FS_INVALID);
     IfsFsHostRuntimeV2 aligned;
     transfer_view(&aligned,h);
-    return v2_leave_operation(format_classic(&aligned,variant,label,flags));
+    /* Use the original logical sector for on-disk geometry even if
+     * transfer_view widened physical writes for a 512e device. */
+    return v2_leave_operation(format_classic(&aligned,h->logical_sector_bytes,variant,label,flags));
 }
 
 #endif /* hosted format */
