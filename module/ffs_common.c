@@ -3,7 +3,7 @@
  * The canonical FFS drop-in engine owns all on-disk parsing and mutation.
  */
 #include "ffs_module.h"
-#include <infiltratr/filesystem_partition_provider_v2.h>
+#include "filesystem_partition_provider_v2.h"
 #include "../native/filesystems/ffs/core/ffs_primitives.h"
 #include <infiltratr/filesystem_module_v2.h>
 #include <infiltratr/filesystem_format_choices_v2.h>
