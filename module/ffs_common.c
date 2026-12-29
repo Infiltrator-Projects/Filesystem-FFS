@@ -3,6 +3,7 @@
  * The canonical FFS drop-in engine owns all on-disk parsing and mutation.
  */
 #include "ffs_module.h"
+#include <infiltratr/filesystem_partition_provider_v2.h>
 #include "../native/filesystems/ffs/core/ffs_primitives.h"
 #include <infiltratr/filesystem_module_v2.h>
 #include <infiltratr/filesystem_format_choices_v2.h>
@@ -2737,8 +2738,9 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t id,
 }
 __attribute__((used,retain,section(".ifsmeta")))
 static const char identity[]="IFS-MODULE:ffs:common2";
-static const IfsFsModuleApiV2 api={
-    IFS_FS_COMMON_ABI_V2,sizeof(IfsFsModuleApiV2),"ffs",
+static const IfsPartitionModuleV2 api = {
+    {
+    IFS_FS_COMMON_ABI_V2,sizeof(IfsPartitionModuleV2),"ffs",
 #if defined(IFS_FFS_FIRMWARE_BUILD)
     IFS_FS_PROFILE_FREESTANDING|IFS_FS_PROFILE_FIRMWARE,
 #else
@@ -2752,9 +2754,11 @@ static const IfsFsModuleApiV2 api={
         |
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_DEFRAG)|
         IFS_FS_GROUP_BIT(IFS_FS_GROUP_ALLOCATION),query_group
+},
+    IFS_PARTITION_PROVIDER_V2
 };
 __attribute__((visibility("default")))
 const IfsFsModuleApiV2 *infiltrator_filesystem_api_v2(void)
 {
-    return &api;
+    return &api.base;
 }
