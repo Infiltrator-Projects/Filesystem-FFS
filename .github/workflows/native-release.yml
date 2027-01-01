@@ -95,7 +95,7 @@ jobs:
             -o "$RUNNER_TEMP/previous.deb"
           echo "c298ea8261e1c374c3157cdce238ab3868f5f6416e55fee791a9ed2a7a4d5c0d  $RUNNER_TEMP/previous.deb" | sha256sum -c -
           dpkg-deb -x "$RUNNER_TEMP/previous.deb" "$RUNNER_TEMP/previous"
-          previous="$RUNNER_TEMP/previous/System/Libraries/Filesystems/FFS.so"
+          previous="$RUNNER_TEMP/previous/System/Filesystems/FFS.so"
           echo "e1075e74a3f8af752ce7bb8fe64dcdb9b713232e5a7fd79f23727e710314076f  $previous" | sha256sum -c -
           for profile in portable installed; do
             driver_dir="$RUNNER_TEMP/$profile/System/Libraries/Filesystems"
