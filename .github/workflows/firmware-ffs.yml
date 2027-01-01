@@ -23,7 +23,7 @@ jobs:
           ctest --test-dir build/firmware-ci --output-on-failure
           stage="$RUNNER_TEMP/stage"
           DESTDIR="$stage" cmake --install build/firmware-ci
-          module="$stage/System/Filesystems/FFS.so"
+          module="$stage/System/Libraries/Filesystems/FFS.so"
           cmp "$module" build/firmware-ci/FFS.so
           bash tests/check-freestanding-v2.sh "$module"
           cp -- "$module" "$RUNNER_TEMP/firmware.so"
@@ -50,7 +50,7 @@ jobs:
           original_byte=$(od -An -tu1 -N1 -j "$checksum_byte" "$build/corrupt.img")
           printf '%b' "\\$(printf '%03o' "$((original_byte ^ 1))")" |
             dd of="$build/corrupt.img" bs=1 seek="$checksum_byte" conv=notrunc status=none
-          "$build/verify" "$RUNNER_TEMP/stage/System/Filesystems/FFS.so" \
+          "$build/verify" "$RUNNER_TEMP/stage/System/Libraries/Filesystems/FFS.so" \
              "$build/media.img" "$build/kernel.bin" "$build/initramfs" \
              "$build/corrupt.img"
           (cd "$build" && sha256sum -c original.sha256)

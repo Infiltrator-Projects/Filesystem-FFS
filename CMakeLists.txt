@@ -78,7 +78,7 @@ if(BUILD_TESTING)
     target_include_directories(ffs-primitives-test PRIVATE "${FFS}/core")
     add_test(NAME ffs-original-primitives COMMAND ffs-primitives-test)
 endif()
-install(TARGETS ffs-unified LIBRARY DESTINATION /System/Filesystems)
+install(TARGETS ffs-unified LIBRARY DESTINATION /System/Libraries/Filesystems)
 # Install only this filesystem's illustrated PDF beside its native shared object.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/FFS.pdf"
-        DESTINATION /System/Resources/Documentation RENAME Filesystem-FFS.pdf)
+        DESTINATION /System/Resources/Manuals/Filesystems RENAME "FFS.pdf")

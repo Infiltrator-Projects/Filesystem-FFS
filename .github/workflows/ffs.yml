@@ -22,7 +22,7 @@ jobs:
           trap 'rm -rf "$stage"' EXIT
           DESTDIR="$stage" cmake --install build/cmake-unified
           test "$(find "$stage" -type f | wc -l)" -eq 2
-          test -f "$stage/System/Filesystems/FFS.so"
-          test -f "$stage/System/Resources/Documentation/Filesystem-FFS.pdf"
-          test "$(head -c 5 "$stage/System/Resources/Documentation/Filesystem-FFS.pdf")" = '%PDF-'
+          test -f "$stage/System/Libraries/Filesystems/FFS.so"
+          test -f "$stage/System/Resources/Manuals/Filesystems/FFS.pdf"
+          test "$(head -c 5 "$stage/System/Resources/Manuals/Filesystems/FFS.pdf")" = '%PDF-'
     if: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) }}

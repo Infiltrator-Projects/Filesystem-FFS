@@ -56,7 +56,7 @@ Writes require exclusive durable host access. Do not infer DOS7 or universal dir
 
 ## 5. Build, installation and release
 
-The target installation is `/System/Filesystems/FFS.so` and `/System/Resources/Documentation/Filesystem-FFS.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
+The target installation is `/System/Libraries/Filesystems/FFS.so` and `/System/Resources/Manuals/Filesystems/FFS.pdf`. The project release policy is a portable amd64 DEB and a CPU-native source-first RUN, with GitHub's automatic source archive; do not treat this policy statement as verification of the current installer payload. The release workflow is the authoritative executable build and package specification. Historical adapters and test artifacts are not additional production filesystem authorities.
 
 ## 6. Qualification and limitations
 
