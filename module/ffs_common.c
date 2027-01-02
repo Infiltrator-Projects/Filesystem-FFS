@@ -1564,22 +1564,35 @@ static const IfsFsDefragOpsV2 defrag_map_ops={
     ,.execute=guarded_relocation_execute,.verify=guarded_relocation_verify,.recover=guarded_relocation_recover
 #endif
 };
-static const IfsFsCoreOpsV2 core={
-    .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsCoreOpsV2),
-             IFS_FS_GROUP_CORE,0u,
-             IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|
-             #if defined(IFS_FFS_FIRMWARE_BUILD)
-             IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
+#include "filesystem_identity_v2.h"
+
+static int identify_format_v2(const IfsFsHostRuntimeV2 *h)
+{
+    uint8_t b[4];
+    int rc = ifs_id_read(h, 0u, b, sizeof b);
+    if (rc) return rc;
+    return ifs_id_bytes(b, "DOS", 3) && b[3] <= 7u && (b[3] & 1u) ? IFS_FS_OK : IFS_FS_NOT_FOUND;
+}
+
+static const IfsFsIdentityCoreV2 core={
+    {
+        .header={IFS_FS_GROUP_ABI_V2,sizeof(IfsFsIdentityCoreV2),
+                 IFS_FS_GROUP_CORE,0u,
+                 IFS_FS_CORE_PROBE|IFS_FS_CORE_MOUNT|IFS_FS_CORE_STAT|
+                 #if defined(IFS_FFS_FIRMWARE_BUILD)
+                 IFS_FS_CORE_LIST|IFS_FS_CORE_READ},
 #else
-             IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE|
-             IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE},
+                 IFS_FS_CORE_LIST|IFS_FS_CORE_READ|IFS_FS_CORE_WRITE|IFS_FS_CORE_CREATE|
+                 IFS_FS_CORE_REMOVE|IFS_FS_CORE_RENAME|IFS_FS_CORE_TRUNCATE},
 #endif
-    .probe=guarded_probe,.mount=guarded_mount,.unmount=guarded_unmount,
-    .stat=guarded_stat_path,.directory_entry=guarded_nth,.read=guarded_read_file
+        .probe=guarded_probe,.mount=guarded_mount,.unmount=guarded_unmount,
+        .stat=guarded_stat_path,.directory_entry=guarded_nth,.read=guarded_read_file
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
-    ,.write=guarded_write_file,.create=guarded_grow_create,
-      .remove=remove_regular,.rename=rename_regular,.truncate=truncate_regular
+        ,.write=guarded_write_file,.create=guarded_grow_create,
+          .remove=remove_regular,.rename=rename_regular,.truncate=truncate_regular
 #endif
+    },
+    IFS_FS_IDENTITY_TAG_V2, identify_format_v2
 };
 #if !defined(IFS_FFS_FIRMWARE_BUILD)
 /* DOS1/DOS3/DOS5/DOS7 empty-volume formatter. The FFS provider owns all disk structures;
@@ -2727,7 +2740,7 @@ static const IfsFsGroupHeaderV2 *query_group(uint32_t id,
 {
     if(minimum>IFS_FS_GROUP_ABI_V2 || maximum<IFS_FS_GROUP_ABI_V2)
         return NULL;
-    if(id==IFS_FS_GROUP_CORE)return &core.header;
+    if(id==IFS_FS_GROUP_CORE)return &core.base.header;
 #ifndef IFS_FFS_FIRMWARE_BUILD
     if (id == IFS_FS_GROUP_FORMAT_PROFILE) return &format_profile_group.base.header;
 #endif
